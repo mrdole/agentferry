@@ -35,7 +35,7 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends groff jq shellcheck
           python -m pip install -q ruff==0.8.6
       - name: ruff
-        run: ruff check bin/agentferry contrib/vscode/build-vsix.py tests/
+        run: ruff check bin/agentferry contrib/vscode/build-vsix.py .github/release-notes.py tests/
       - name: shellcheck
         run: shellcheck -S warning -s bash bin/agentferry-handoff completions/agentferry.bash
       - name: make check (syntax, man pages, versions, unit tests)

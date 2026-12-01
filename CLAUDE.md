@@ -27,3 +27,5 @@ README.md explains how it works; `man/man1/*.1` are the user docs.
 ## Don'ts
 - Never write VS Code's state.vscdb (it overwrites outside edits); groups are read-only here.
 - No secrets, tokens or personal details in the repo.
+- Releases: `make release` on a clean, pushed main pushes tag vX.Y.Z; `.github/workflows/release.yml` builds the
+  .vsix from that commit, attests it (provenance) and publishes. Never upload a locally built .vsix.
