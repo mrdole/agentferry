@@ -38,7 +38,7 @@ Full docs: `man agentferry`, `man agentferry-handoff`.
 make install                         # ~/.local (bin, share/man, share/bash-completion), no sudo
 sudo make install PREFIX=/usr/local  # system-wide
 make uninstall                       # same PREFIX as install
-make check                           # syntax + man page lint
+make check                           # syntax, man page lint, unit tests
 make vscode-tasks                    # VS Code user tasks in every window (only if you have none yet)
 make vsix                            # build the VS Code extension into dist/
 make vscode-ext                      # build + install it into VS Code (then Reload Window)

@@ -5,6 +5,8 @@ Security fix: update from 0.5.0.
 - `agentferry.path` (the program the extension runs) is now read from user settings only. In 0.5.0 a folder's
   `.vscode/settings.json` could set it, so opening a crafted repo could run a program of its choosing.
 - Declares Workspace Trust support: in untrusted folders `agentferry.path` is ignored.
+- `agentferry-handoff` only accepts session ids in the form Claude Code writes before putting one in a command line.
+- Tests (fake home, hostile session names, a real VS Code run) and CI.
 
 ## 0.5.0 (2026-12-01)
 First public release, under the new name agentferry (was ccr).

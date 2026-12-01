@@ -1,0 +1,7 @@
+# `ruff check bin/agentferry contrib/vscode/build-vsix.py tests/` (CI pins the ruff version).
+target-version = "py39"
+line-length = 120
+
+[lint]
+select = ["E", "F", "B", "S102", "S307", "S602", "S604", "S605"]   # errors, pyflakes, bugbear, shell/exec use
+ignore = ["E501", "E731", "E741"]                                      # long lines, assigned lambdas, `l` names

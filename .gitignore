@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 dist/
+tests/vscode/node_modules/
+tests/vscode/.vscode-test/
