@@ -10,13 +10,21 @@ let out, tree, view, status;
 let phone = []; // phone sessions from the last refresh
 
 const cfg = (k, d) => vscode.workspace.getConfiguration("agentferry").get(k, d);
+
+// agentferry.path names a program to run, so it only counts from user settings (package.json also marks it
+// "scope": "machine" and restricted in untrusted folders). A folder's .vscode/settings.json can't pick it.
+function customPath() {
+  const i = vscode.workspace.getConfiguration("agentferry").inspect("path");
+  const v = i && i.globalValue;
+  return typeof v === "string" ? v.trim() : "";
+}
 const nameOf = (s) => s.Title || s.Name;
 
 let extDir = "";
 
 // The bundled agentferry (bin/agentferry next to this file) unless agentferry.path names another one.
 function agentferry(args) {
-  const custom = cfg("path", "");
+  const custom = customPath();
   const env = { ...process.env, PATH: `${process.env.PATH || ""}:${path.join(os.homedir(), ".local/bin")}` };
   const [file, argv] = custom ? [custom, args] : ["python3", [path.join(extDir, "bin", "agentferry"), ...args]];
   return new Promise((resolve) => {
@@ -46,7 +54,7 @@ function checkNeeds() {
 async function sessions() {
   const ps = await agentferry(["ps", "--format", "json"]);
   if (ps.code !== 0) {
-    const why = ps.err && ps.err.code === "ENOENT" ? `${cfg("path", "") || "python3"} not found` : ps.text;
+    const why = ps.err && ps.err.code === "ENOENT" ? `${customPath() || "python3"} not found` : ps.text;
     throw new Error(`agentferry ps failed: ${why}`);
   }
   return JSON.parse(ps.text);

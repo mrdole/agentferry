@@ -2,12 +2,22 @@
   "name": "agentferry",
   "displayName": "agentferry: move Claude Code sessions between desk, phone and cloud",
   "description": "Unofficial, not affiliated with Anthropic. Moves Claude Code sessions between VS Code tabs, the Claude phone app (Remote Control) and Claude Code on the web, from a list with lights and take-back buttons. Linux; needs tmux, jq, python3.",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "publisher": "mrdole",
   "license": "MIT",
   "icon": "media/icon.png",
   "engines": {
     "vscode": "^1.90.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "agentferry.path is ignored in untrusted folders.",
+      "restrictedConfigurations": [
+        "agentferry.path"
+      ]
+    },
+    "virtualWorkspaces": false
   },
   "main": "./extension.js",
   "activationEvents": [
@@ -216,7 +226,8 @@
         "agentferry.path": {
           "type": "string",
           "default": "",
-          "description": "Leave empty to use the agentferry bundled with this extension. Set a command or full path to use another agentferry (e.g. one installed with make install)."
+          "description": "Leave empty to use the agentferry bundled with this extension. Set a command or full path to use another agentferry (e.g. one installed with make install). User settings only: a folder's .vscode/settings.json cannot set it.",
+          "scope": "machine"
         },
         "agentferry.closeTabOnSend": {
           "type": "boolean",
