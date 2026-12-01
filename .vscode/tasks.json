@@ -4,9 +4,17 @@
     {
       "label": "check: agentferry",
       "group": "test",
-      "detail": "Syntax-checks bin/agentferry, bin/agentferry-handoff and the bash completion, lints the man pages",
+      "detail": "Syntax checks, man page lint, version checks and the unit tests (tests/: fake home, nothing real touched)",
       "type": "shell",
       "command": "make check",
+      "problemMatcher": []
+    },
+    {
+      "label": "check: extension in a real VS Code",
+      "detail": "Downloads VS Code into tests/vscode/.vscode-test and runs tests/vscode/suite (opens a test window for a few seconds)",
+      "type": "shell",
+      "command": "cd tests/vscode && npm ci --ignore-scripts --no-audit --no-fund && npm test",
+      "group": "test",
       "problemMatcher": []
     },
     {

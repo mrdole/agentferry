@@ -16,7 +16,11 @@ README.md explains how it works; `man/man1/*.1` are the user docs.
   line in the PR body.
 
 ## Checks
-- `make check`: syntax of both scripts + completion, man page lint (groff -ww).
+- `make check`: syntax of both scripts + completion, man page lint (groff -ww), versions, and the unit tests:
+  `tests/test_cli.py` (fake home, stand-in tmux/claude/code on PATH; hostile session names) and
+  `tests/extension-config.test.js` (extension with a faked vscode API). Add a test with every behaviour change.
+- `tests/vscode/`: the extension in a real VS Code (`npm ci && npm test`; CI runs it under xvfb on 1.90 and stable).
+- CI (`.github/workflows/ci.yml`) also runs ruff (`ruff.toml`) and shellcheck. Actions are pinned by commit SHA.
 - Read-only commands are safe to run any time: `agentferry ps`, `agentferry groups`, `agentferry logs`, `agentferry inspect`, `agentferry-handoff` (no args).
 - `agentferry run`, `agentferry stop`, `agentferry-handoff phone|desk` start or stop real sessions: only with the maintainer's yes, and clean up after.
 

@@ -13,7 +13,7 @@
 # Names are the session names `agentferry-handoff` lists (myapp-ec, webapp-03, ...) or full session ids.
 set -uo pipefail
 
-HANDOFF_VERSION=0.5.0
+HANDOFF_VERSION=0.5.1
 reg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions
 tsess=${AGENTFERRY_TMUX_SESSION:-${CCR_TMUX_SESSION:-rc-resumed}}
 hours=${HANDOFF_HOURS:-12}
@@ -42,6 +42,9 @@ live() {
     kill -0 "$pid" 2>/dev/null && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$sid" "$entry" "$status" "$st" "$cwd" "$name"
   done
 }
+
+# Session ids go into commands tmux runs through a shell: only accept the uuid form Claude Code writes.
+valid_sid() { [[ $1 =~ ^[0-9a-fA-F-]{8,64}$ ]]; }
 
 transcript() { echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(sed 's|[/.]|-|g' <<<"$1")/$2.jsonl"; }
 wanted() {  # wanted NAME [SID]: no names given, or one of them is this name or session id
@@ -111,6 +114,7 @@ phone)
   while IFS=$'\t' read -r pid sid entry status st cwd name; do
     [[ $entry == claude-vscode ]] || continue
     wanted "$name" "$sid" || continue
+    valid_sid "$sid" || { echo "skip  $name: odd session id"; continue; }
     ((${#names[@]})) || (( st >= cutoff )) || continue
     [[ -s $(transcript "$cwd" "$sid") ]] || { echo "skip  $name: empty"; continue; }
     if [[ $status != idle && $force == 0 ]]; then echo "skip  $name: $status (use -f to move anyway)"; continue; fi
@@ -155,6 +159,7 @@ desk)
   while IFS=$'\t' read -r name sid cwd group; do
     [[ -n $sid ]] || continue
     wanted "$name" "$sid" || continue
+    valid_sid "$sid" || { echo "skip  $name: odd session id"; continue; }
     if ((here)) && ! grep -qxF "$(realpath "$cwd")" <<<"$herefolders"; then continue; fi
     ppid_=$(live | awk -F'\t' -v s="$sid" '$2==s && $3!="claude-vscode"{print $1"\t"$4}')
     rpid=${ppid_%%$'\t'*}; st=${ppid_#*$'\t'}

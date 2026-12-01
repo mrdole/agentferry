@@ -1,0 +1,11 @@
+{
+  "name": "agentferry-vscode-tests",
+  "private": true,
+  "description": "Runs the extension in a real VS Code (downloaded by @vscode/test-electron). Not shipped.",
+  "scripts": {
+    "test": "node runTest.js"
+  },
+  "devDependencies": {
+    "@vscode/test-electron": "2.5.2"
+  }
+}
