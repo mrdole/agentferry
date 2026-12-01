@@ -1,0 +1,91 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "check: agentferry",
+      "group": "test",
+      "detail": "Syntax-checks bin/agentferry, bin/agentferry-handoff and the bash completion, lints the man pages",
+      "type": "shell",
+      "command": "make check",
+      "problemMatcher": []
+    },
+    {
+      "label": "deploy: install agentferry",
+      "group": "build",
+      "detail": "Installs agentferry + agentferry-handoff, man pages and bash completion into PREFIX (default ~/.local); asks first",
+      "type": "shell",
+      "command": "[ \"${input:confirmInstall}\" = install ] && make install PREFIX=\"${input:prefix}\" || echo cancelled",
+      "problemMatcher": []
+    },
+    {
+      "label": "build: VS Code extension (.vsix)",
+      "group": "build",
+      "detail": "Builds dist/agentferry-<version>.vsix with bin/agentferry and bin/agentferry-handoff bundled; nothing is installed or published",
+      "type": "shell",
+      "command": "make vsix",
+      "problemMatcher": []
+    },
+    {
+      "label": "deploy: install the VS Code extension",
+      "group": "build",
+      "detail": "Builds dist/agentferry-<version>.vsix (bundles bin/agentferry + bin/agentferry-handoff) and installs it into this VS Code (then Reload Window); asks first",
+      "type": "shell",
+      "command": "[ \"${input:confirmExt}\" = install ] && make vscode-ext || echo cancelled",
+      "problemMatcher": []
+    },
+    {
+      "label": "deploy: GitHub release",
+      "group": "build",
+      "detail": "Publishes a public GitHub release v<version> with the .vsix (main must be clean and pushed); asks first",
+      "type": "shell",
+      "command": "[ \"${input:confirmRelease}\" = publish ] && make release || echo cancelled",
+      "problemMatcher": []
+    },
+    {
+      "label": "check: agentferry ps",
+      "group": "test",
+      "detail": "Lists the live Claude sessions on this machine (read-only)",
+      "type": "shell",
+      "command": "python3 bin/agentferry ps",
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "confirmInstall",
+      "type": "pickString",
+      "description": "Install agentferry now?",
+      "options": [
+        "cancel",
+        "install"
+      ],
+      "default": "cancel"
+    },
+    {
+      "id": "confirmExt",
+      "type": "pickString",
+      "description": "Install the agentferry button into VS Code now?",
+      "options": [
+        "cancel",
+        "install"
+      ],
+      "default": "cancel"
+    },
+    {
+      "id": "prefix",
+      "type": "promptString",
+      "description": "Install prefix",
+      "default": "${env:HOME}/.local"
+    },
+    {
+      "id": "confirmRelease",
+      "type": "pickString",
+      "description": "Publish a public GitHub release now?",
+      "options": [
+        "cancel",
+        "publish"
+      ],
+      "default": "cancel"
+    }
+  ]
+}

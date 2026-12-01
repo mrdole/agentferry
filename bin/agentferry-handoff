@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# agentferry-handoff: move a Claude conversation between the VS Code panel (desk) and the
+# phone app (Remote Control), so only one copy is ever live and nothing forks.
+#
+#   agentferry-handoff                 show where each recent conversation lives
+#   agentferry-handoff phone [name..]  desk -> phone: stop the VS Code copy, resume the SAME
+#                           conversation in tmux "rc-resumed" with Remote Control on
+#   agentferry-handoff desk  [name..]  phone -> desk: stop the tmux copy, reopen the conversation
+#                           in VS Code (brings up the workspace window that holds that project first)
+#   --here                  only conversations of this folder's workspace (the window you run it in)
+#   -f / --force            also move conversations that are mid-turn (busy)
+# No names = every idle conversation started in the last $HANDOFF_HOURS hours (default 12).
+# Names are the session names `agentferry-handoff` lists (myapp-ec, webapp-03, ...) or full session ids.
+set -uo pipefail
+
+HANDOFF_VERSION=0.5.0
+reg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions
+tsess=${AGENTFERRY_TMUX_SESSION:-${CCR_TMUX_SESSION:-rc-resumed}}
+hours=${HANDOFF_HOURS:-12}
+force=0
+here=0
+args=()
+for a in "$@"; do
+  case $a in
+    -f|--force) force=1 ;;
+    --here) here=1 ;;
+    -h|--help|help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -V|--version) echo "agentferry-handoff $HANDOFF_VERSION"; exit 0 ;;
+    *) args+=("$a") ;;
+  esac
+done
+mode=${args[0]:-status}
+names=("${args[@]:1}")
+
+cutoff=$(( ($(date +%s) - hours * 3600) * 1000 ))
+
+# One line per live registered session: pid sid entry status startedAt cwd name
+live() {
+  for f in "$reg"/*.json; do
+    jq -r '[.pid, .sessionId, (.entrypoint // "?"), (.status // "?"), (.startedAt // 0), .cwd, (.name // "?")] | @tsv' "$f" 2>/dev/null
+  done | while IFS=$'\t' read -r pid sid entry status st cwd name; do
+    kill -0 "$pid" 2>/dev/null && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$sid" "$entry" "$status" "$st" "$cwd" "$name"
+  done
+}
+
+transcript() { echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(sed 's|[/.]|-|g' <<<"$1")/$2.jsonl"; }
+wanted() {  # wanted NAME [SID]: no names given, or one of them is this name or session id
+  ((${#names[@]} == 0)) && return 0
+  local n; for n in "${names[@]}"; do [[ $n == "$1" || ( -n ${2:-} && $n == "$2" ) ]] && return 0; done; return 1
+}
+
+stop_pid() {  # SIGTERM, wait up to 10 s
+  kill -TERM "$1" 2>/dev/null
+  for _ in $(seq 20); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.5; done
+  echo "  ! pid $1 did not exit"; return 1
+}
+
+# VS Code workspace files (AGENTFERRY_WORKSPACES, default ~/Projects/workspaces + ~/Projects).
+#   ws_for DIR      -> the .code-workspace to open for DIR (first folder == DIR wins, then any folder == DIR)
+#   ws_folders DIR  -> every folder of DIR's workspace (DIR alone if none)
+ws_py() {
+  python3 - "$@" <<'PY'
+import glob, json, os, re, sys
+mode, d = sys.argv[1], os.path.realpath(sys.argv[2])
+dirs = os.environ.get("AGENTFERRY_WORKSPACES") or os.environ.get("CCR_WORKSPACES") or f"{os.path.expanduser('~/Projects/workspaces')}:{os.path.expanduser('~/Projects')}"
+first, anyw = [], []
+for wd in dirs.split(":"):
+    for f in sorted(glob.glob(os.path.join(wd, "*.code-workspace"))):
+        try:
+            txt = re.sub(r"^\s*//.*$", "", open(f).read(), flags=re.M)
+            txt = re.sub(r",(\s*[}\]])", r"\1", txt)
+            folders = [os.path.realpath(os.path.join(os.path.dirname(f), os.path.expanduser(x["path"])))
+                       for x in json.loads(txt).get("folders", [])]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if folders and folders[0] == d:
+            first.append((f, folders))
+        elif d in folders:
+            anyw.append((f, folders))
+hit = (first or anyw or [(None, [d])])[0]
+print(hit[0] or "" if mode == "ws" else "\n".join(hit[1]))
+PY
+}
+ws_for() { ws_py ws "$1"; }
+ws_folders() { ws_py folders "$1"; }
+
+# tmux windows we own: name <tab> sid <tab> cwd
+phone_windows() {
+  tmux list-windows -t "$tsess" -F $'#W\t#{@sid}\t#{@cwd}\t#{@group}' 2>/dev/null || true
+}
+
+case $mode in
+status)
+  echo "DESK (VS Code):"
+  live | while IFS=$'\t' read -r pid sid entry status st cwd name; do
+    [[ $entry == claude-vscode ]] || continue
+    (( st >= cutoff )) || continue
+    [[ -s $(transcript "$cwd" "$sid") ]] || { echo "  $name  (empty)"; continue; }
+    echo "  $name  $status  ${cwd/#$HOME/~}"
+  done
+  echo "PHONE (tmux $tsess):"
+  phone_windows | while IFS=$'\t' read -r name sid cwd group; do
+    st=$(live | awk -F'\t' -v s="$sid" '$2==s && $3!="claude-vscode"{print $4}')
+    echo "  $name  ${st:-starting/stopped}  ${cwd/#$HOME/~}"
+  done
+  echo; echo "agentferry-handoff phone [name..]   |   agentferry-handoff desk [name..]"
+  ;;
+
+phone)
+  moved=0
+  while IFS=$'\t' read -r pid sid entry status st cwd name; do
+    [[ $entry == claude-vscode ]] || continue
+    wanted "$name" "$sid" || continue
+    ((${#names[@]})) || (( st >= cutoff )) || continue
+    [[ -s $(transcript "$cwd" "$sid") ]] || { echo "skip  $name: empty"; continue; }
+    if [[ $status != idle && $force == 0 ]]; then echo "skip  $name: $status (use -f to move anyway)"; continue; fi
+    echo "-> phone  $name"
+    stop_pid "$pid" || continue
+    cmd="claude --resume $sid --remote-control $(printf %q "$name")"
+    if tmux has-session -t "$tsess" 2>/dev/null; then
+      tmux new-window -d -t "$tsess" -n "$name" -c "$cwd" "$cmd"
+    else
+      tmux new-session -d -s "$tsess" -n "$name" -c "$cwd" "$cmd"
+    fi
+    tmux set-option -w -t "$tsess:$name" @sid "$sid"
+    tmux set-option -w -t "$tsess:$name" @cwd "$cwd"
+    ok=0
+    for _ in $(seq 20); do   # wait up to ~20 s for Remote Control to come up
+      sleep 1
+      link=$(tmux capture-pane -p -J -t "$tsess:$name" 2>/dev/null | grep -o 'https://claude.ai/code/session_[A-Za-z0-9]*' | tail -1)
+      [[ -n $link ]] && { echo "   live: $link"; ok=1; break; }
+    done
+    if ((ok == 0)); then
+      echo "   ! not live yet; its screen shows:"
+      tmux capture-pane -p -t "$tsess:$name" | grep -v '^\s*$' | tail -8 | sed 's/^/     /'
+      echo "   (tmux attach -t $tsess to answer it, Ctrl-b d to leave)"
+    fi
+    moved=$((moved + 1))
+  done < <(live)
+  echo "$moved moved. They appear in the Claude app in a few seconds; the VS Code tabs now show a stopped session (leave or close them)."
+  ;;
+
+desk)
+  # env to reach the running VS Code from an SSH shell
+  cpid=$(pgrep -u "$USER" -x code | head -1)
+  if [[ -z $cpid ]]; then echo "agentferry-handoff: VS Code isn't running; start it, then rerun." >&2; exit 1; fi
+  for v in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
+    val=$(tr '\0' '\n' </proc/"$cpid"/environ | sed -n "s/^$v=//p" | head -1)
+    [[ -n $val ]] && export "$v=$val"
+  done
+  unset VSCODE_IPC_HOOK_CLI   # from a VS Code terminal, don't force everything into *this* window
+  herefolders=""
+  ((here)) && herefolders=$(ws_folders "$PWD")
+  moved=0
+  while IFS=$'\t' read -r name sid cwd group; do
+    [[ -n $sid ]] || continue
+    wanted "$name" "$sid" || continue
+    if ((here)) && ! grep -qxF "$(realpath "$cwd")" <<<"$herefolders"; then continue; fi
+    ppid_=$(live | awk -F'\t' -v s="$sid" '$2==s && $3!="claude-vscode"{print $1"\t"$4}')
+    rpid=${ppid_%%$'\t'*}; st=${ppid_#*$'\t'}
+    if [[ -n $rpid && $st != idle && $force == 0 ]]; then echo "skip  $name: $st (use -f to move anyway)"; continue; fi
+    echo "-> desk   $name"
+    [[ -n $rpid ]] && stop_pid "$rpid"
+    tmux kill-window -t "$tsess:$name" 2>/dev/null
+    ws=$(ws_for "$cwd")
+    if [[ -n $ws ]]; then
+      code "$ws" >/dev/null 2>&1                    # brings that workspace's window forward (opens it if closed)
+      echo "   window: $(basename "$ws" .code-workspace) workspace"
+    else
+      code "$cwd" >/dev/null 2>&1                   # no workspace file holds it: the folder's own window
+      echo "   window: folder ${cwd/#$HOME/~}"
+    fi
+    sleep 2
+    code --open-url "vscode://anthropic.claude-code/open?session=$sid" >/dev/null 2>&1
+    [[ -n $group ]] && echo "   add it to group \"$group\": Command Palette -> Claude Code: Add Session Tab to Group"
+    moved=$((moved + 1))
+  done < <(phone_windows)
+  if ((moved == 0)); then
+    echo "nothing to take over$( ((here)) && echo " for this workspace (try without --here)")."
+  else
+    echo "$moved moved back. If an old stopped tab for it is still open in VS Code, close that one."
+  fi
+  ;;
+
+*) echo "agentferry-handoff: unknown command '$mode' (try: agentferry-handoff --help)" >&2; exit 2 ;;
+esac

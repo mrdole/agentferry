@@ -1,0 +1,103 @@
+.TH AGENTFERRY 1 "2026-11-30" "agentferry" "agentferry manual"
+.SH NAME
+agentferry \- docker-style control of Claude Code sessions (desk = VS Code tab, phone = tmux + Remote Control)
+.SH SYNOPSIS
+.nf
+\fBagentferry ps\fR [\-\-filter \fIkey\fR=\fIvalue\fR]... [\-\-format json|\fITEMPLATE\fR]
+\fBagentferry new\fR \fIproject\fR [\fIgroup\fR [\fIname\fR]] [\-p \fIprompt-file\fR] [\-\-dry\-run]
+\fBagentferry run\fR [\-g \fIgroup\fR] [\-n \fIname\fR] [\-p \fIprompt-file\fR] [\-\-dry\-run]
+\fBagentferry\fR [\fIname\fR [\fIprompt-file\fR]]
+\fBagentferry groups\fR | \fBls\fR
+\fBagentferry logs\fR \fIname\fR [\-n \fIN\fR] [\-\-full]
+\fBagentferry inspect\fR \fIname\fR
+\fBagentferry attach\fR \fIname\fR
+\fBagentferry stop\fR \fIname\fR
+\fBagentferry phone\fR|\fBdesk\fR [\fIname\fR...]
+\fBagentferry cloud\fR [\fB\-f\fR] \fIname\fR... | \fB\-\-forget\fR \fIname\fR...
+\fBagentferry help\fR
+.fi
+.SH COMMANDS
+.TP
+.B ps
+Every live Claude session on this machine: NAME, WHERE (phone = tmux rc-resumed with Remote Control,
+terminal = some other terminal, desk = VS Code tab), STATUS (idle, busy, empty = never used), GROUP, PROJECT, UP.
+.TP
+.BI "ps \-\-format " TEMPLATE
+Like docker: fields
+{{.Name}} {{.Where}} {{.Status}} {{.Group}} {{.Project}} {{.Up}} {{.ID}} {{.Pid}} {{.Link}} {{.Dir}} {{.Title}} (the tab title: renamed title, else the AI title);
+\\t and \\n work. \fB\-\-format json\fR prints everything.
+.TP
+.BI "ps \-\-filter " key = value
+Like docker: keep only matching sessions. Keys: name (prefix), where (phone, desk, terminal),
+status (idle, busy, empty), group, project. Case-insensitive; repeat to combine.
+.TP
+.B new
+New session in \fI~/Projects/project\fR (or a path) from any folder, Remote Control on, in tmux.
+\fIgroup\fR is one of that folder's VS Code groups (any case; \fBnone\fR = no group); a name that is not a
+group yet is used as the label, with a note to create it in VS Code. Anything left out is asked for.
+A name with spaces becomes a tmux window with dashes (theme fix \-> theme\-fix).
+\fB\-\-dry\-run\fR prints what would start, without starting it.
+.TP
+.B run
+Same as \fBnew\fR, for the current folder: new session in the current folder with Remote Control on, in tmux. Asks for a group (this folder's VS Code
+groups, n = new, 0 = none) and a name unless \-g / \-n are given (\-g none = no group).
+\-p sends a file as the first message. Prints the claude.ai link once live.
+Plain \fBagentferry\fR, and \fBagentferry\fR \fIname\fR [\fIprompt-file\fR], do the same.
+.TP
+.BR groups ", " ls
+VS Code session groups per folder, with session counts; marks the folder you are in.
+.TP
+.B logs
+The conversation's last messages (default 6, \-n to change, \-\-full for no trimming). Works for desk and phone sessions.
+.TP
+.B inspect
+Everything known about one session, as JSON (id, pid, folder, transcript, link).
+.TP
+.B attach
+Open a phone session's tmux window. Ctrl-b d to leave without stopping it.
+.TP
+.B stop
+Stop a phone session. The conversation is kept: reopen it from VS Code's history, or \fBclaude \-\-resume\fR \fIid\fR.
+.TP
+.BR phone ", " desk
+Hand off between VS Code and the phone; see \fBhandoff\fR(1).
+\fBdesk\fR also takes cloud sessions: it pulls one down with \fBclaude \-\-teleport\fR in a tmux window, sends
+one short message (a teleported history is only saved to disk after a message), then hands it to the project's
+VS Code window like a phone session. The cloud's branch is not checked out. The cloud session stays on
+claude.ai/code until you archive it there.
+.TP
+.BI "cloud [\-f] " name...
+Move desk or phone sessions to Claude Code on the web. Claude Code can't move a conversation there, so this starts
+a NEW cloud session (\fBclaude \-\-cloud\fR, run in a scratch tmux session because it needs a terminal) whose first
+message is the title and last messages of the conversation, then stops the local copy. The cloud clones what is
+pushed to GitHub, without uncommitted changes; agentferry prints Claude's note when the branch is ahead.
+The folder must be a git repo that Claude already trusts. Cloud sessions show in \fBagentferry ps\fR as WHERE cloud,
+but only the ones agentferry started: Claude Code has no command that lists cloud sessions.
+.TP
+.BI "cloud \-\-forget " name...
+Remove a cloud session from agentferry's list (~/.local/state/agentferry/cloud.json). The session itself stays on claude.ai/code.
+.PP
+\fIname\fR is what \fBagentferry ps\fR shows; a unique prefix or a session id also works (\fBagentferry logs 3d\fR).
+.SH EXAMPLES
+.nf
+agentferry ps
+agentferry ps \-\-filter group=ui
+agentferry ps \-\-filter where=phone \-\-format '{{.Name}}\\t{{.Link}}'
+agentferry new webapp ui "theme fix"
+agentferry new myapp                       # pick group and name
+cd ~/Projects/myapp && agentferry run \-g design \-n "login fix"
+cd ~/Projects/api && agentferry bugfix ~/.local/share/claude-prompts/bugfix.md
+agentferry logs myapp-ec \-n 3
+agentferry desk bugfix
+.fi
+.SH NOTES
+VS Code groups can only be changed inside VS Code (Command Palette \-> Claude Code: Add Session Tab to Group);
+\fBagentferry\fR reads them from VS Code's last saved state, so the newest change can be a minute behind.
+Groups belong to the folder they were made in (a group made in ~/Projects/webapp lists only that folder's sessions).
+.SH FILES
+~/.local/bin/agentferry, ~/.claude/sessions/*.json (live registry), ~/.local/share/claude-prompts/,
+~/.config/Code/User/globalStorage/state.vscdb (read only), ~/.local/state/agentferry/cloud.json (cloud sessions agentferry started).
+AGENTFERRY_PROJECTS_DIR (default ~/Projects) is where \fBagentferry new\fR looks for projects.
+.SH SEE ALSO
+.BR agentferry-handoff (1),
+.BR tmux (1)

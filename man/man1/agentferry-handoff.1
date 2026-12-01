@@ -1,0 +1,71 @@
+.TH AGENTFERRY-HANDOFF 1 "2026-11-30" "agentferry" "agentferry manual"
+.SH NAME
+agentferry-handoff \- move a Claude conversation between VS Code (desk) and the phone app
+.SH SYNOPSIS
+.B agentferry-handoff
+.br
+.B agentferry-handoff phone
+.RI [ name ...]
+.RB [ \-f ]
+.br
+.B agentferry-handoff desk
+.RI [ name ...]
+.RB [ \-f ]
+.RB [ \-\-here ]
+.SH DESCRIPTION
+Only one copy of a conversation runs at a time, so nothing forks.
+.TP
+.B agentferry-handoff
+Show each recent conversation and where it lives: DESK (VS Code tab) or PHONE (tmux rc-resumed).
+.TP
+.B agentferry-handoff phone
+Stop the VS Code copy and resume the same conversation in tmux with Remote Control on.
+It appears in the Claude app under the same name; the command waits and prints its link,
+or shows its screen if something (a first-run prompt) is in the way.
+The old VS Code tab is then stale: close it, don't type in it.
+.TP
+.B agentferry-handoff desk
+Stop the phone copy, bring forward the VS Code window of the workspace that holds that project
+(the .code-workspace in ~/Projects/workspaces or ~/Projects whose first folder is the project, else any that
+contains it, else the bare folder) and reopen the conversation there,
+with everything done on the phone. Sessions started with
+.BR agentferry (1)
+also get a reminder of the group to add the tab to.
+.PP
+No names = every idle conversation (started in the last HANDOFF_HOURS hours, default 12).
+Names are the ones
+.B agentferry-handoff
+lists (myapp-ec, notes-94, ...) or full session ids (what the VS Code button sends, since two sessions can share a name).
+.SH OPTIONS
+.TP
+.B \-f, \-\-force
+Also move conversations that are mid-turn.
+.TP
+.B \-\-here
+Only conversations whose project is a folder of the current folder's workspace: run it from a VS Code
+terminal to take over just that window's sessions.
+.SH EXAMPLES
+.nf
+agentferry-handoff
+agentferry-handoff phone notes-94
+agentferry-handoff desk notes-94
+agentferry-handoff desk \-\-here
+HANDOFF_HOURS=48 agentferry-handoff phone
+.fi
+.SH NOTES
+Empty conversations (never used) are skipped. If an old stopped tab for the conversation is still open
+in VS Code after
+.BR "agentferry-handoff desk" ,
+close it and keep the reopened one.
+.SH VS CODE
+\fBmake vscode-tasks\fR (in the agentferry repo) adds user tasks to every window: Terminal \-> Run Task \->
+\fBagentferry: take over phone sessions\fR (this window's projects, or all) and \fBagentferry: list sessions\fR.
+.SH ENVIRONMENT
+.TP
+.B AGENTFERRY_WORKSPACES
+Colon-separated folders searched for .code-workspace files (default ~/Projects/workspaces:~/Projects).
+.SH FILES
+~/.local/bin/agentferry-handoff, ~/.claude/sessions/*.json (live session registry)
+.SH SEE ALSO
+.BR agentferry (1),
+.BR tmux (1)

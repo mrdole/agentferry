@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""agentferry: docker-style control of Claude Code sessions on one Linux machine (desk = VS Code tab, phone = tmux + Remote Control).
+
+  agentferry ps [--filter KEY=VALUE]... [--format json|TEMPLATE]
+                                    live sessions; filter keys name where status group project (e.g. group=ui,
+                                    where=phone); template fields: {{.Name}} {{.Where}} {{.Status}} {{.Group}}
+                                    {{.Project}} {{.Up}} {{.ID}} {{.Pid}} {{.Link}} {{.Dir}} {{.Title}}
+  agentferry new PROJECT [GROUP] [NAME] [-p PROMPT_FILE] [--dry-run]
+                                    new session in ~/Projects/PROJECT from anywhere, e.g.
+                                    `agentferry new webapp ui "theme fix"` (asks for what's left out)
+  agentferry run [-g GROUP] [-n NAME] [-p PROMPT_FILE] [--dry-run]
+                                    new session in this folder, Remote Control on (asks for group/name if not given;
+                                    -g none = no group). `agentferry` alone and `agentferry NAME [PROMPT_FILE]` do the same.
+  agentferry groups | ls                   VS Code session groups per folder
+  agentferry logs NAME [-n N] [--full]     last N messages of the conversation (default 6)
+  agentferry inspect NAME                  everything known about a session, as JSON
+  agentferry attach NAME                   open a phone session's tmux window (Ctrl-b d to leave)
+  agentferry stop NAME                     stop a phone session (its conversation stays; resume it later)
+  agentferry phone [NAME..] | desk [NAME..]   hand off between VS Code and the phone (runs `agentferry-handoff`); `desk` also pulls a
+                                    cloud session back (teleport, then into its project's VS Code window)
+  agentferry cloud [-f] NAME..             move desk/phone sessions to Claude Code on the web: a NEW cloud session started
+                                    with a summary of the conversation (the history stays here); the local copy stops
+  agentferry cloud --forget NAME..         drop a cloud session from agentferry's list (agentferry can only list the ones it started)
+  agentferry help | --version              this text (`man agentferry` for the long version) | version
+NAME = what `agentferry ps` shows (myapp-ec, notes-94, ...); a unique prefix or the session id works too.
+"""
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+
+def env(name, default=None):
+    """AGENTFERRY_<name>, or the old CCR_<name> from before the rename."""
+    return os.environ.get(f"AGENTFERRY_{name}") or os.environ.get(f"CCR_{name}") or default
+
+__version__ = "0.5.0"
+
+HOME = Path.home()
+CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+REG = CLAUDE / "sessions"
+PROJECTS = CLAUDE / "projects"
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+VSDB = Path(env("VSCODE_DB") or XDG_CONFIG / "Code/User/globalStorage/state.vscdb")
+TSESS = env("TMUX_SESSION", "rc-resumed")
+SUBCMDS = {"ps", "run", "cloud", "new", "groups", "ls", "list", "logs", "inspect", "attach", "stop", "phone", "desk", "help",
+           "-h", "--help", "-V", "--version"}
+
+
+def die(msg, code=1):
+    """Exit codes: 1 = runtime error (not found, nothing to do), 2 = usage error."""
+    print(f"agentferry: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def sh(*args):
+    r = subprocess.run(args, capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def transcript(cwd, sid):
+    return PROJECTS / re.sub(r"[/.]", "-", cwd) / f"{sid}.jsonl"
+
+
+def title(tr):
+    """The conversation's title as the VS Code tab shows it: last custom (renamed) title, else last AI title."""
+    try:
+        with tr.open("rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 2_000_000))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    for key in ("customTitle", "aiTitle"):
+        m = re.findall(r'"' + key + r'":"((?:[^"\\]|\\.)*)"', tail)
+        if m:
+            try:
+                return json.loads('"' + m[-1] + '"')
+            except json.JSONDecodeError:
+                return m[-1]
+    return ""
+
+
+def vs_groups():
+    """{folder: [{name, sessionIds}]} from VS Code's last saved state (read-only)."""
+    if not VSDB.exists():
+        return {}
+    try:
+        con = sqlite3.connect(f"file:{VSDB}?immutable=1", uri=True)
+        row = con.execute("select value from ItemTable where key='Anthropic.claude-code'").fetchone()
+        con.close()
+    except sqlite3.Error:
+        return {}
+    d = json.loads(row[0]) if row else {}
+    return {k.split(":", 1)[1]: v for k, v in d.items() if k.startswith("sessionGroups:")}
+
+
+def tmux_windows():
+    """{sid: {window, cwd, group}} for windows in the phone tmux session."""
+    out = sh("tmux", "list-windows", "-t", TSESS, "-F", "#W\t#{@sid}\t#{@cwd}\t#{@group}")
+    wins = {}
+    for line in out.splitlines():
+        w, sid, cwd, group = (line.split("\t") + ["", "", ""])[:4]
+        if sid:
+            wins[sid] = {"window": w, "cwd": cwd, "group": group}
+    return wins
+
+
+def pane_link(window):
+    text = sh("tmux", "capture-pane", "-p", "-J", "-t", f"{TSESS}:{window}")
+    m = re.findall(r"https://claude\.ai/code/session_[A-Za-z0-9]+", text)
+    return m[-1] if m else ""
+
+
+def ago(ms):
+    s = max(0, int(time.time() - ms / 1000))
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+    return f"{s // 86400}d{(s % 86400) // 3600}h"
+
+
+def sessions():
+    groups = vs_groups()
+    gid = {sid: g["name"] for gs in groups.values() for g in gs for sid in g.get("sessionIds", [])}
+    wins = tmux_windows()
+    out, seen = [], set()
+    for f in sorted(REG.glob("*.json")):
+        try:
+            r = json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not alive(r.get("pid")) or r.get("sessionId") in seen:
+            continue
+        sid, cwd = r.get("sessionId", ""), r.get("cwd", "")
+        seen.add(sid)
+        w = wins.get(sid)
+        if r.get("entrypoint") == "claude-vscode":
+            where = "desk"
+        elif w:
+            where = "phone"
+        else:
+            where = "terminal"
+        tr = transcript(cwd, sid)
+        s = {
+            "Name": w["window"] if w else r.get("name", "?"),
+            "Where": where,
+            "Status": r.get("status", "?") if tr.exists() and tr.stat().st_size else "empty",
+            "Group": (w or {}).get("group") or gid.get(sid, ""),
+            "Project": Path(cwd).name,
+            "Up": ago(r.get("startedAt", 0)),
+            "ID": sid,
+            "Pid": r.get("pid"),
+            "Link": pane_link(w["window"]) if w else "",
+            "Dir": cwd,
+            "Transcript": str(tr),
+            "Title": title(tr),
+            "Entrypoint": r.get("entrypoint", ""),
+            "StartedAt": r.get("startedAt", 0),
+        }
+        out.append(s)
+    # phone windows whose process is gone (still starting, or exited)
+    for sid, w in wins.items():
+        if sid not in seen:
+            out.append({"Name": w["window"], "Where": "phone", "Status": "starting/exited", "Group": w["group"],
+                        "Project": Path(w["cwd"]).name, "Up": "-", "ID": sid, "Pid": "", "Link": pane_link(w["window"]),
+                        "Dir": w["cwd"], "Transcript": str(transcript(w["cwd"], sid)),
+                        "Title": title(transcript(w["cwd"], sid)), "Entrypoint": "", "StartedAt": 0})
+    out += cloud_rows()
+    order = {"phone": 0, "terminal": 1, "desk": 2, "cloud": 3}
+    out.sort(key=lambda s: (order.get(s["Where"], 4), s["Project"], s["Name"]))
+    return out
+
+
+# ---- cloud (Claude Code on the web) -----------------------------------------------------------
+# Claude Code can't list cloud sessions from a script, so agentferry keeps its own list of the ones it started.
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agentferry"
+_OLD_STATE = STATE.with_name("ccr")  # before the rename
+if _OLD_STATE.is_dir() and not STATE.exists():
+    try:
+        _OLD_STATE.rename(STATE)
+    except OSError:
+        pass
+CLOUD = STATE / "cloud.json"
+
+
+def cloud_load():
+    try:
+        return json.loads(CLOUD.read_text())
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def cloud_save(items):
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = CLOUD.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, indent=2))
+    tmp.replace(CLOUD)
+
+
+def cloud_rows():
+    rows = []
+    for c in cloud_load():
+        rows.append({"Name": c.get("Name") or f"{Path(c['Dir']).name}-cloud-{c['ID'][-4:].lower()}", "Where": "cloud",
+                     "Status": "cloud", "Group": c.get("Group", ""), "Project": Path(c["Dir"]).name,
+                     "Up": ago(c.get("Created", 0)), "ID": c["ID"], "Pid": "", "Link": c.get("Link", ""),
+                     "Dir": c["Dir"], "Transcript": "", "Title": c.get("Title", ""), "Entrypoint": "cloud",
+                     "StartedAt": c.get("Created", 0)})
+    return rows
+
+
+def trusted(d):
+    try:
+        cfg = json.loads((HOME / ".claude.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    return bool(cfg.get("projects", {}).get(d, {}).get("hasTrustDialogAccepted"))
+
+
+def tmux_scratch(cwd, cmd, done, timeout):
+    """Run CMD in a throwaway tmux session (Claude's --cloud needs a terminal). Returns (screen, tmux name)."""
+    name = f"af-tmp-{uuid.uuid4().hex[:6]}"
+    subprocess.run(["tmux", "new-session", "-d", "-s", name, "-x", "220", "-y", "50", "-c", cwd,
+                    f"{cmd}; echo __AF_EXIT $?; sleep 60"], check=True)
+    screen, end = "", time.time() + timeout
+    while time.time() < end:
+        time.sleep(1)
+        screen = sh("tmux", "capture-pane", "-p", "-J", "-t", name)
+        if re.search(done, screen) or "__AF_EXIT" in screen:
+            break
+    return screen, name
+
+
+def brief(s, limit=6000):
+    """First message of the cloud session: where it came from, title, the last messages."""
+    msgs = messages(Path(s["Transcript"]))
+    parts, total = [], 0
+    for who, _, t in reversed(msgs):
+        t = t if len(t) <= 1500 else t[:1500] + " …"
+        if total + len(t) > limit:
+            break
+        parts.insert(0, f"--- {who}:\n{t}")
+        total += len(t)
+    return (f"This continues a conversation from the user's computer (moved to the cloud by agentferry; local session "
+            f"{s['ID']}, folder {s['Dir']}). Title: {s.get('Title') or s['Name']}.\n"
+            f"The full history stays on the computer; these are its last messages:\n\n" + "\n\n".join(parts) +
+            "\n\nReply with a short summary of where things stand, then wait for the user's next message.")
+
+
+def stop_local(s):
+    if s["Pid"]:
+        try:
+            os.kill(int(s["Pid"]), 15)
+        except OSError:
+            pass
+        for _ in range(20):
+            if not alive(s["Pid"]):
+                break
+            time.sleep(0.5)
+    if s["Where"] == "phone":
+        subprocess.run(["tmux", "kill-window", "-t", f"{TSESS}:{s['Name']}"], capture_output=True)
+
+
+def to_cloud(s, force):
+    label = s["Name"]
+    if s["Where"] == "cloud":
+        return print(f"skip  {label}: already in the cloud")
+    if s["Where"] not in ("desk", "phone"):
+        return print(f"skip  {label}: a {s['Where']} session; only desk and phone sessions move to the cloud")
+    if s["Status"] == "empty":
+        return print(f"skip  {label}: empty")
+    if s["Status"] != "idle" and not force:
+        return print(f"skip  {label}: {s['Status']} (use -f to move anyway)")
+    if not sh("git", "-C", s["Dir"], "rev-parse", "--show-toplevel").strip():
+        return print(f"skip  {label}: {s['Dir']} is not a git repo (cloud sessions start from a repo)")
+    if not trusted(s["Dir"]):
+        return print(f"skip  {label}: {s['Dir']} isn't trusted yet; run claude there once and accept the prompt")
+    STATE.mkdir(parents=True, exist_ok=True)
+    bf = STATE / f"brief-{s['ID']}.txt"
+    bf.write_text(brief(s))
+    print(f"-> cloud  {label}")
+    screen, tname = tmux_scratch(s["Dir"], f"claude --cloud \"$(cat {shlex.quote(str(bf))})\"",
+                                 r"Created cloud session|Enter to confirm|[Ee]rror", 180)
+    subprocess.run(["tmux", "kill-session", "-t", tname], capture_output=True)
+    bf.unlink(missing_ok=True)
+    m = re.search(r"https://claude\.ai/code/(session_[A-Za-z0-9]+)", screen)
+    if not m:
+        lines = [l for l in screen.splitlines() if l.strip() and "__AF_EXIT" not in l]
+        print("   ! no cloud session; the screen shows:")
+        print("\n".join("     " + l for l in lines[-8:]))
+        return
+    cid = m.group(1)
+    items = [c for c in cloud_load() if c["ID"] != cid]
+    items.append({"ID": cid, "Link": f"https://claude.ai/code/{cid}", "Title": s.get("Title") or s["Name"],
+                  "Name": f"{s['Name']}-cloud", "Dir": s["Dir"], "Group": s["Group"], "From": s["ID"],
+                  "Created": int(time.time() * 1000)})
+    cloud_save(items)
+    stop_local(s)
+    print(f"   live: https://claude.ai/code/{cid}")
+    for l in screen.splitlines():
+        if re.search(r"ahead of|uncommitted|without", l):
+            print(f"   note: {l.strip()}")
+    return True
+
+
+def reg_entry(sid):
+    for f in REG.glob("*.json"):
+        try:
+            r = json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if r.get("sessionId") == sid and alive(r.get("pid")):
+            return r
+    return {}
+
+
+def from_cloud(c):
+    """cloud -> desk: teleport into a tmux window, send one message so the history is saved, then `agentferry-handoff desk`."""
+    if not trusted(c["Dir"]):
+        return print(f"skip  {c['Name']}: {c['Dir']} isn't trusted yet; run claude there once and accept the prompt")
+    print(f"<- cloud  {c['Name']}")
+    win = re.sub(r"[.:\s]+", "-", c["Name"])
+    before = {f.name for f in REG.glob("*.json")}
+    cmd = f"claude --teleport {c['ID']}"
+    if subprocess.run(["tmux", "has-session", "-t", TSESS], capture_output=True).returncode == 0:
+        subprocess.run(["tmux", "new-window", "-d", "-t", TSESS, "-n", win, "-c", c["Dir"], cmd], check=True)
+    else:
+        subprocess.run(["tmux", "new-session", "-d", "-s", TSESS, "-n", win, "-c", c["Dir"], cmd], check=True)
+    target = f"{TSESS}:{win}"
+    sid, end = None, time.time() + 120
+    while time.time() < end and not sid:
+        time.sleep(2)
+        screen = sh("tmux", "capture-pane", "-p", "-J", "-t", target)
+        if re.search(r"[Ss]tash|Enter to confirm|[Ee]rror", screen) and "Session resumed" not in screen:
+            subprocess.run(["tmux", "kill-window", "-t", target], capture_output=True)
+            lines = [l for l in screen.splitlines() if l.strip()]
+            print("   ! teleport stopped; its screen showed:\n" + "\n".join("     " + l for l in lines[-6:]))
+            print(f"   (commit or stash changes in {c['Dir']} first)")
+            return
+        for f in REG.glob("*.json"):
+            if f.name in before:
+                continue
+            try:
+                r = json.loads(f.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            if alive(r.get("pid")) and str(r.get("tmux", "")).startswith(f"{TSESS}:") and r.get("cwd") == c["Dir"]:
+                sid = r["sessionId"]
+    if not sid:
+        subprocess.run(["tmux", "kill-window", "-t", target], capture_output=True)
+        return print("   ! teleport didn't start a local session in 2 minutes")
+    time.sleep(4)
+    subprocess.run(["tmux", "send-keys", "-t", target, "-l",
+                    f"Moved back to this computer by agentferry from the cloud ({c['Link']}). Reply with the single word OK."])
+    time.sleep(1)
+    subprocess.run(["tmux", "send-keys", "-t", target, "Enter"])
+    tr = transcript(c["Dir"], sid)
+    for _ in range(90):
+        time.sleep(1)
+        if tr.exists() and reg_entry(sid).get("status") == "idle":
+            break
+    for k, v in (("@sid", sid), ("@cwd", c["Dir"]), ("@group", c.get("Group", ""))):
+        subprocess.run(["tmux", "set-option", "-w", "-t", target, k, v])
+    cloud_save([x for x in cloud_load() if x["ID"] != c["ID"]])
+    print(f"   local session {sid} (the cloud session stays on claude.ai/code; archive it there when done)")
+    return sid
+
+
+def cmd_cloud(args):
+    """agentferry cloud [-f] NAME..   desk/phone -> cloud.   agentferry cloud --forget NAME..   drop from agentferry's cloud list."""
+    force = "-f" in args or "--force" in args
+    names = [a for a in args if a not in ("-f", "--force", "--forget")]
+    if not names:
+        die("usage: agentferry cloud [-f] NAME..  |  agentferry cloud --forget NAME..", 2)
+    if "--forget" in args:
+        for n in names:
+            c = find(n)
+            if c["Where"] != "cloud":
+                die(f"{c['Name']} is not a cloud session")
+            cloud_save([x for x in cloud_load() if x["ID"] != c["ID"]])
+            print(f"forgot {c['Name']} (it still exists on claude.ai/code until you archive it there)")
+        return
+    moved = sum(1 for n in names if to_cloud(find(n), force))
+    print(f"{moved} moved to the cloud. Each is a NEW cloud session started with a summary; the old tab is stopped."
+          if moved else "nothing moved.")
+    sys.exit(0 if moved else 1)
+
+
+def cmd_desk(args):
+    """agentferry desk [NAME..]: phone sessions via handoff; cloud sessions are teleported, then handed to VS Code."""
+    flags = [a for a in args if a.startswith("-")]
+    names = [a for a in args if not a.startswith("-")]
+    rest, sids = [], []
+    for n in names:
+        c = next((x for x in cloud_rows() if n in (x["ID"], x["Name"])), None)
+        if c:
+            sid = from_cloud(c)
+            if sid:
+                sids.append(sid)
+        else:
+            rest.append(n)
+    if names and not rest and not sids:
+        sys.exit(1)
+    exec_handoff(["desk", *flags, *rest, *sids])
+
+
+def exec_handoff(args):
+    """Run agentferry-handoff: the copy next to this script if there is one (the VS Code extension bundles both), else PATH."""
+    sys.stdout.flush()
+    sib = Path(__file__).resolve().with_name("agentferry-handoff")
+    try:
+        if sib.is_file():
+            os.execvp("bash", ["bash", str(sib), *args])
+        os.execvp("agentferry-handoff", ["agentferry-handoff", *args])
+    except FileNotFoundError:
+        die("agentferry-handoff is not installed (make install)")
+
+
+def find(name):
+    ss = sessions()
+    for key in ("Name", "ID"):
+        hit = [s for s in ss if s[key] == name]
+        if len(hit) == 1:
+            return hit[0]
+    hit = [s for s in ss if s["Name"].startswith(name) or s["ID"].startswith(name)]
+    if len(hit) == 1:
+        return hit[0]
+    if not hit:
+        die(f"no live session called {name!r} (see: agentferry ps)")
+    die(f"{name!r} matches several: " + ", ".join(s["Name"] for s in hit))
+
+
+def fmt(template, s):
+    t = template.replace("\\t", "\t").replace("\\n", "\n")
+    return re.sub(r"\{\{\s*\.(\w+)\s*\}\}", lambda m: str(s.get(m.group(1), "")), t)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_ps(args):
+    f = None
+    if "--format" in args:
+        i = args.index("--format")
+        f = args[i + 1] if i + 1 < len(args) else die("--format needs a value", 2)
+    ss = sessions()
+    for i, a in enumerate(args):
+        if a == "--filter":
+            if i + 1 >= len(args) or "=" not in args[i + 1]:
+                die("--filter needs KEY=VALUE (keys: name where status group project)", 2)
+            k, v = args[i + 1].split("=", 1)
+            key = k.strip().capitalize()
+            if key not in ("Name", "Where", "Status", "Group", "Project"):
+                die(f"unknown filter key {k!r} (keys: name where status group project)", 2)
+            ss = [x for x in ss if str(x[key]).lower() == v.lower() or
+                  (key == "Name" and str(x[key]).lower().startswith(v.lower()))]
+    if f == "json":
+        print(json.dumps(ss, indent=2))
+        return
+    if f:
+        for s in ss:
+            print(fmt(f, s))
+        return
+    cols = ["Name", "Where", "Status", "Group", "Project", "Up"]
+    w = {c: max([len(c)] + [len(str(s[c])) for s in ss]) for c in cols}
+    print("  ".join(c.upper().ljust(w[c]) for c in cols))
+    for s in ss:
+        print("  ".join(str(s[c]).ljust(w[c]) for c in cols))
+    if not ss:
+        print("(no live sessions)")
+
+
+def cmd_groups(args):
+    here = os.path.realpath(os.getcwd())
+    gs = {k: v for k, v in vs_groups().items() if v}
+    if not gs:
+        print("no VS Code session groups saved yet")
+    for folder in sorted(gs):
+        print(folder.replace(str(HOME), "~", 1) + ("   <- here" if folder == here else ""))
+        for g in gs[folder]:
+            n = len(g.get("sessionIds", []))
+            print(f"    {g['name']:<16} {n} session{'' if n == 1 else 's'}")
+    print("(from VS Code's last saved state; make groups in VS Code: "
+          "Command Palette -> Claude Code: Add Session Tab to Group)")
+
+
+def ask(prompt):
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        print(file=sys.stderr)
+        die("no input (run it in a terminal)")
+
+
+PROJECTS_DIR = Path(env("PROJECTS_DIR") or HOME / "Projects")
+
+
+def parse_opts(args, opts):
+    """Split args into {option: value} for the given value-taking options (+ flags) and the positionals."""
+    got, pos, i = {}, [], 0
+    while i < len(args):
+        a = args[i]
+        if a in opts:
+            if opts[a] is None:                      # flag
+                got[a] = True
+                i += 1
+                continue
+            if i + 1 >= len(args):
+                die(f"{a} needs a value", 2)
+            got[opts[a]] = args[i + 1]
+            i += 2
+            continue
+        pos.append(a)
+        i += 1
+    return got, pos
+
+
+def pick_group(cwd, group):
+    """Resolve a group for folder cwd: None = ask from the menu, 'none' = no group, else match an existing
+    VS Code group case-insensitively (a new name is kept as typed, with a note)."""
+    names = [g["name"] for g in vs_groups().get(cwd, [])]
+    if group is None:
+        print(f"Folder: {cwd.replace(str(HOME), '~', 1)}")
+        for n, g in enumerate(names, 1):
+            print(f"  {n}) {g}")
+        print("  n) new group name\n  0) no group")
+        pick = ask("Group: ")
+        if pick in ("", "0"):
+            return ""
+        if pick.lower() == "n":
+            group = ask("New group name: ")
+        elif pick.isdigit() and 1 <= int(pick) <= len(names):
+            return names[int(pick) - 1]
+        else:
+            die("no such choice", 2)
+    if group.lower() == "none":
+        return ""
+    norm = lambda x: re.sub(r"[\s_-]", "", x.lower())
+    for n in names:
+        if norm(n) == norm(group):
+            return n
+    if group:
+        print(f"note: {Path(cwd).name} has no VS Code group {group!r} yet; the session is labelled with it. "
+              "Create it in VS Code when you take the session to the desk.")
+    return group
+
+
+def resolve_project(p):
+    """A project name (folder under ~/Projects) or a path."""
+    path = Path(p).expanduser() if ("/" in p or p in (".", "..")) else PROJECTS_DIR / p
+    if not path.is_dir():
+        have = sorted(d.name for d in PROJECTS_DIR.iterdir() if d.is_dir() and not d.name.startswith("."))
+        norm = lambda x: re.sub(r"[\s_-]", "", x.lower())
+        import difflib
+        close = [h for h in have if norm(p) in norm(h)] or difflib.get_close_matches(p, have, 3, 0.6)
+        die(f"no project {p!r} in {PROJECTS_DIR}" + (f" (did you mean: {', '.join(close[:5])})" if close else ""))
+    return os.path.realpath(path)
+
+
+def start_session(cwd, group, name, promptfile, dry_run=False):
+    if promptfile and not (Path(promptfile).is_file() and Path(promptfile).stat().st_size):
+        die(f"prompt file not found: {promptfile}")
+    group = pick_group(cwd, group)
+    if not name:
+        name = ask("Session name: ") or f"{Path(cwd).name}-{time.strftime('%H%M')}"
+
+    rcname = f"{group}: {name}" if group else name
+    win = re.sub(r"[.:\s]+", "-", name.strip())
+    sid = str(uuid.uuid4())
+    cmd = f"claude --session-id {sid} --remote-control {shlex.quote(rcname)}"
+    if promptfile:
+        cmd += f' "$(cat {shlex.quote(os.path.realpath(promptfile))})"'
+    if dry_run:
+        print(f"would start {rcname!r} in {cwd.replace(str(HOME), '~', 1)} (tmux {TSESS}:{win})")
+        print(f"  {cmd}")
+        return
+
+    if subprocess.run(["tmux", "has-session", "-t", TSESS], capture_output=True).returncode == 0:
+        if win in sh("tmux", "list-windows", "-t", TSESS, "-F", "#W").split("\n"):
+            die(f"a session called {win!r} is already running (agentferry ps)")
+        subprocess.run(["tmux", "new-window", "-d", "-t", TSESS, "-n", win, "-c", cwd, cmd], check=True)
+    else:
+        subprocess.run(["tmux", "new-session", "-d", "-s", TSESS, "-n", win, "-c", cwd, cmd], check=True)
+    for k, v in (("@sid", sid), ("@cwd", cwd), ("@group", group)):
+        subprocess.run(["tmux", "set-option", "-w", "-t", f"{TSESS}:{win}", k, v])
+
+    for _ in range(20):
+        time.sleep(1)
+        link = pane_link(win)
+        if link:
+            print(f'live: "{rcname}" (in the Claude app)  {link}')
+            print(f"desk later: agentferry desk {win}")
+            return
+    print("! not live yet; its screen shows:")
+    screen = [l for l in sh("tmux", "capture-pane", "-p", "-t", f"{TSESS}:{win}").splitlines() if l.strip()]
+    print("\n".join("   " + l for l in screen[-8:]))
+    print(f"(agentferry attach {win}; Ctrl-b d to leave)")
+
+
+RUN_OPTS = {"-g": "group", "--group": "group", "-n": "name", "--name": "name", "-p": "prompt", "--prompt": "prompt",
+            "--dry-run": None}
+
+
+def cmd_run(args):
+    """agentferry run [-g GROUP] [-n NAME] [-p FILE] [--dry-run]  (old form: agentferry NAME [FILE]) -- in the current folder."""
+    o, pos = parse_opts(args, RUN_OPTS)
+    name = o.get("name") or (pos[0] if pos else None)
+    prompt = o.get("prompt") or (pos[1] if len(pos) > 1 else None)
+    start_session(os.path.realpath(os.getcwd()), o.get("group"), name, prompt, "--dry-run" in o)
+
+
+def cmd_new(args):
+    """agentferry new PROJECT [GROUP] [NAME] [-p FILE] [--dry-run] -- from anywhere."""
+    o, pos = parse_opts(args, RUN_OPTS)
+    if not pos:
+        die("usage: agentferry new PROJECT [GROUP] [NAME] [-p PROMPT_FILE] [--dry-run]", 2)
+    cwd = resolve_project(pos[0])
+    group = o.get("group") or (pos[1] if len(pos) > 1 else None)
+    name = o.get("name") or (pos[2] if len(pos) > 2 else None)
+    if len(pos) > 3:
+        die("too many arguments (quote a name with spaces)", 2)
+    start_session(cwd, group, name, o.get("prompt"), "--dry-run" in o)
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text")
+
+
+def messages(tr):
+    """[(who, time, text)] of a transcript's user/assistant text messages."""
+    msgs = []
+    if not tr.is_file():
+        return msgs
+    for line in tr.read_text(errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if e.get("type") not in ("user", "assistant") or e.get("isMeta") or e.get("isSidechain"):
+            continue
+        t = text_of((e.get("message") or {}).get("content")).strip()
+        if not t or t.startswith("<"):
+            continue
+        ts = e.get("timestamp", "")
+        try:
+            from datetime import datetime
+            ts = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%m-%d %H:%M")
+        except ValueError:
+            ts = ts[:16]
+        msgs.append(("you" if e["type"] == "user" else "claude", ts, t))
+    return msgs
+
+
+def cmd_logs(args):
+    if not args:
+        die("usage: agentferry logs NAME [-n N] [--full]", 2)
+    n, full = 6, "--full" in args
+    if "-n" in args:
+        i = args.index("-n")
+        n = int(args[i + 1])
+    s = find(args[0])
+    tr = Path(s["Transcript"])
+    if not tr.exists():
+        die("no conversation yet")
+    msgs = messages(tr)
+    for who, ts, t in msgs[-n:]:
+        if not full and len(t) > 600:
+            t = t[:600] + " …"
+        print(f"--- {who} {ts}\n{t}\n")
+
+
+def cmd_inspect(args):
+    if not args:
+        die("usage: agentferry inspect NAME", 2)
+    s = find(args[0])
+    tr = Path(s["Transcript"])
+    s["TranscriptBytes"] = tr.stat().st_size if tr.exists() else 0
+    print(json.dumps(s, indent=2))
+
+
+def cmd_attach(args):
+    if not args:
+        die("usage: agentferry attach NAME", 2)
+    s = find(args[0])
+    if s["Where"] != "phone":
+        die(f"{s['Name']} is a {s['Where']} session; only phone sessions live in tmux")
+    target = f"{TSESS}:{s['Name']}"
+    if os.environ.get("TMUX"):
+        os.execvp("tmux", ["tmux", "switch-client", "-t", target])
+    subprocess.run(["tmux", "select-window", "-t", target])
+    os.execvp("tmux", ["tmux", "attach", "-t", TSESS])
+
+
+def cmd_stop(args):
+    if not args:
+        die("usage: agentferry stop NAME", 2)
+    s = find(args[0])
+    if s["Where"] != "phone":
+        die(f"{s['Name']} is a {s['Where']} session; close it where it runs")
+    if s["Pid"]:
+        try:
+            os.kill(int(s["Pid"]), 15)
+        except OSError:
+            pass
+        for _ in range(20):
+            if not alive(s["Pid"]):
+                break
+            time.sleep(0.5)
+    subprocess.run(["tmux", "kill-window", "-t", f"{TSESS}:{s['Name']}"], capture_output=True)
+    print(f"stopped {s['Name']} (conversation {s['ID']} kept; reopen it in VS Code's history or: claude --resume {s['ID']})")
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        return cmd_run([])
+    c, rest = argv[0], argv[1:]
+    if c not in SUBCMDS:              # old form: agentferry NAME [PROMPT_FILE]
+        return cmd_run(argv)
+    if c in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return
+    if c in ("-V", "--version"):
+        print(f"agentferry {__version__}")
+        return
+    if c == "desk":
+        return cmd_desk(rest)
+    if c == "phone" and any(x["Where"] == "cloud" for n in rest if not n.startswith("-") for x in [find(n)]):
+        die("cloud sessions are already reachable from the phone: Claude app -> Code. Use `agentferry desk` to pull one back.")
+    if c == "phone":
+        exec_handoff([c, *rest])
+    {"ps": cmd_ps, "run": cmd_run, "new": cmd_new, "groups": cmd_groups, "ls": cmd_groups, "list": cmd_groups, "logs": cmd_logs,
+     "inspect": cmd_inspect, "attach": cmd_attach, "stop": cmd_stop, "cloud": cmd_cloud}[c](rest)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        sys.exit(0)

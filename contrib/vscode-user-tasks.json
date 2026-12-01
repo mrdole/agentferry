@@ -1,0 +1,28 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "agentferry: take over phone sessions",
+      "detail": "Brings Claude sessions running on the phone (tmux rc-resumed) back into VS Code, each in its project's workspace window",
+      "type": "shell",
+      "command": "case \"${input:agentferryDeskScope}\" in this*) agentferry desk --here ;; all*) agentferry desk ;; *) echo cancelled ;; esac",
+      "problemMatcher": []
+    },
+    {
+      "label": "agentferry: list sessions",
+      "detail": "agentferry ps: every live Claude session (desk, phone, terminal) with group and status",
+      "type": "shell",
+      "command": "agentferry ps",
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "agentferryDeskScope",
+      "type": "pickString",
+      "description": "Take over which phone sessions?",
+      "options": ["this window's projects", "all phone sessions", "cancel"],
+      "default": "this window's projects"
+    }
+  ]
+}

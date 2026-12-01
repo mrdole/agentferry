@@ -1,0 +1,15 @@
+# Changelog
+
+## 0.5.0 (2026-12-01)
+First public release, under the new name agentferry (was ccr).
+- Commands are `agentferry` and `agentferry-handoff`; extension id `mrdole.agentferry`, settings `agentferry.*`.
+- The old `CCR_*` environment variables still work, and `~/.local/state/ccr` moves to `~/.local/state/agentferry` on first run.
+- New icon.
+
+## 0.4.0 (2026-12-01)
+First shared release.
+- Where list in the Claude Code Sessions sidebar: Local, Local (other windows), Phone and Cloud, with lights.
+- Move local ↔ phone (same conversation, no fork) and local/phone → cloud / cloud → local.
+- Take all back on the Phone and Cloud sections; phone icon on the Sessions panel and on Claude tabs.
+- The stopped tab closes after a send; a stale copy closes before a take back.
+- Bundles the CLI (then `bin/ccr`, `bin/handoff`).
