@@ -65,13 +65,17 @@ vscode-ext: vsix
 	code --install-extension dist/agentferry-$(VERSION).vsix --force
 	@echo "installed: run Developer: Reload Window in each VS Code window"
 
-# Publish a GitHub release v$(VERSION) with the .vsix. Needs a clean tree on main, pushed.
-release: vsix
+# Release v$(VERSION): checks here, then push the tag. GitHub Actions (.github/workflows/release.yml) builds the
+# .vsix from the tagged commit, attests it and publishes the release. Needs a clean tree on main, pushed.
+release: check
 	@test "$$(git branch --show-current)" = main || { echo "release: switch to main first"; exit 1; }
-	@git diff --quiet HEAD -- bin contrib man Makefile README.md LICENSE || { echo "release: commit first"; exit 1; }
+	@git diff --quiet HEAD || { echo "release: commit first"; exit 1; }
 	@git fetch -q origin main && test "$$(git rev-parse HEAD)" = "$$(git rev-parse origin/main)" || { echo "release: push main first"; exit 1; }
-	gh release create v$(VERSION) dist/agentferry-$(VERSION).vsix --title "agentferry $(VERSION)" \
-	  --notes-file <(sed -n '/^## $(VERSION)/,/^## /p' contrib/vscode/CHANGELOG.md | sed '1d;/^## /d')
+	@if git rev-parse -q --verify "refs/tags/v$(VERSION)" >/dev/null; then echo "release: v$(VERSION) exists; bump the version"; exit 1; fi
+	python3 .github/release-notes.py $(VERSION) >/dev/null
+	git tag -a v$(VERSION) -m "agentferry $(VERSION)"
+	git push origin v$(VERSION)
+	@echo "tag pushed; GitHub Actions publishes the release: gh run list -R mrdole/agentferry -w Release"
 
 uninstall:
 	rm -f $(addprefix $(BINDIR)/,$(BINS)) $(addprefix $(MANDIR)/,$(MANS)) $(COMPDIR)/agentferry $(COMPDIR)/agentferry-handoff

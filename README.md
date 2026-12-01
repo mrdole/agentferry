@@ -42,7 +42,7 @@ make check                           # syntax, man page lint, unit tests
 make vscode-tasks                    # VS Code user tasks in every window (only if you have none yet)
 make vsix                            # build the VS Code extension into dist/
 make vscode-ext                      # build + install it into VS Code (then Reload Window)
-make release                         # GitHub release with the .vsix (from a clean, pushed main)
+make release                         # push tag vX.Y.Z; Actions builds, attests and publishes the .vsix
 ```
 
 From any VS Code window: Terminal -> Run Task -> **agentferry: take over phone sessions** (this window's projects, or all)

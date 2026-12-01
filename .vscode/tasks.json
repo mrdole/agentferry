@@ -44,7 +44,7 @@
     {
       "label": "deploy: GitHub release",
       "group": "build",
-      "detail": "Publishes a public GitHub release v<version> with the .vsix (main must be clean and pushed); asks first",
+      "detail": "Pushes tag v<version>; GitHub Actions builds, attests and publishes the release (main must be clean and pushed); asks first",
       "type": "shell",
       "command": "[ \"${input:confirmRelease}\" = publish ] && make release || echo cancelled",
       "problemMatcher": []
