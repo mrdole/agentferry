@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1 (2026-12-01)
+Security fix: update from 0.5.0.
+- `agentferry.path` (the program the extension runs) is now read from user settings only. In 0.5.0 a folder's
+  `.vscode/settings.json` could set it, so opening a crafted repo could run a program of its choosing.
+- Declares Workspace Trust support: in untrusted folders `agentferry.path` is ignored.
+
 ## 0.5.0 (2026-12-01)
 First public release, under the new name agentferry (was ccr).
 - Commands are `agentferry` and `agentferry-handoff`; extension id `mrdole.agentferry`, settings `agentferry.*`.

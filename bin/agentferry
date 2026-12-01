@@ -40,7 +40,7 @@ def env(name, default=None):
     """AGENTFERRY_<name>, or the old CCR_<name> from before the rename."""
     return os.environ.get(f"AGENTFERRY_{name}") or os.environ.get(f"CCR_{name}") or default
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 HOME = Path.home()
 CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")

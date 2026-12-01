@@ -19,6 +19,7 @@ check:
 	bash -n completions/agentferry.bash
 	python3 -c 'import json; json.load(open("contrib/vscode-user-tasks.json")); json.load(open("contrib/vscode/package.json"))'
 	node --check contrib/vscode/extension.js
+	node --test tests/
 	python3 -c 'import ast; ast.parse(open("contrib/vscode/build-vsix.py").read())'
 	@v=$$(sed -n 's/^__version__ = "\(.*\)"/\1/p' bin/agentferry); test "$$v" = "$(VERSION)" || { echo "check: bin/agentferry is $$v, extension is $(VERSION)"; exit 1; }
 	@grep -q "^## $(VERSION) " contrib/vscode/CHANGELOG.md || { echo "check: no CHANGELOG entry for $(VERSION)"; exit 1; }

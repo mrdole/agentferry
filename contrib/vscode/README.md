@@ -55,7 +55,7 @@ instead, set `agentferry.path`.
 
 | Setting | Default | |
 |---|---|---|
-| `agentferry.path` | empty (bundled) | another agentferry command to run |
+| `agentferry.path` | empty (bundled) | another agentferry command to run (user settings only; ignored in a folder's `.vscode/settings.json` and in untrusted folders) |
 | `agentferry.closeTabOnSend` | `true` | close the stopped Claude tab after sending it away |
 | `agentferry.refreshSeconds` | `15` | how often the list refreshes while the window is focused |
 
