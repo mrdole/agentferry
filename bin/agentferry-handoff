@@ -10,10 +10,11 @@
 #   --here                  only conversations of this folder's workspace (the window you run it in)
 #   -f / --force            also move conversations that are mid-turn (busy)
 # No names = every idle conversation started in the last $HANDOFF_HOURS hours (default 12).
-# Names are the session names `agentferry-handoff` lists (myapp-ec, webapp-03, ...) or full session ids.
+# Names: the titles `agentferry-handoff` lists, their dashed form (fix-the-login-page), Claude Code's
+# placeholder names (myapp-ec) or full session ids.
 set -uo pipefail
 
-HANDOFF_VERSION=0.5.1
+HANDOFF_VERSION=0.5.2
 reg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions
 tsess=${AGENTFERRY_TMUX_SESSION:-${CCR_TMUX_SESSION:-rc-resumed}}
 hours=${HANDOFF_HOURS:-12}
@@ -24,7 +25,7 @@ for a in "$@"; do
   case $a in
     -f|--force) force=1 ;;
     --here) here=1 ;;
-    -h|--help|help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help|help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -V|--version) echo "agentferry-handoff $HANDOFF_VERSION"; exit 0 ;;
     *) args+=("$a") ;;
   esac
@@ -34,12 +35,12 @@ names=("${args[@]:1}")
 
 cutoff=$(( ($(date +%s) - hours * 3600) * 1000 ))
 
-# One line per live registered session: pid sid entry status startedAt cwd name
+# One line per live registered session: pid sid entry status startedAt cwd name nameSource
 live() {
   for f in "$reg"/*.json; do
-    jq -r '[.pid, .sessionId, (.entrypoint // "?"), (.status // "?"), (.startedAt // 0), .cwd, (.name // "?")] | @tsv' "$f" 2>/dev/null
-  done | while IFS=$'\t' read -r pid sid entry status st cwd name; do
-    kill -0 "$pid" 2>/dev/null && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$sid" "$entry" "$status" "$st" "$cwd" "$name"
+    jq -r '[.pid, .sessionId, (.entrypoint // "?"), (.status // "?"), (.startedAt // 0), .cwd, (.name // "?"), (.nameSource // "")] | @tsv' "$f" 2>/dev/null
+  done | while IFS=$'\t' read -r pid sid entry status st cwd name nsrc; do
+    kill -0 "$pid" 2>/dev/null && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$sid" "$entry" "$status" "$st" "$cwd" "$name" "$nsrc"
   done
 }
 
@@ -47,9 +48,45 @@ live() {
 valid_sid() { [[ $1 =~ ^[0-9a-fA-F-]{8,64}$ ]]; }
 
 transcript() { echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(sed 's|[/.]|-|g' <<<"$1")/$2.jsonl"; }
-wanted() {  # wanted NAME [SID]: no names given, or one of them is this name or session id
+
+# label_of TRANSCRIPT USER_NAME FALLBACK -> "label<TAB>slug". Same rule as titles()/label()/slug() in agentferry:
+# a /rename title, else a name the user gave, else the AI title, else Claude Code's placeholder name.
+label_of() {
+  python3 -I - "$@" <<'PY'
+import json, re, sys
+tr, user, fallback = sys.argv[1:4]
+t = {"customTitle": "", "aiTitle": ""}
+try:
+    with open(tr, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 2_000_000))
+        tail = f.read().decode("utf-8", "replace")
+except OSError:
+    tail = ""
+for key in t:
+    m = re.findall(r'"' + key + r'":"((?:[^"\\]|\\.)*)"', tail)
+    if m:
+        try:
+            t[key] = json.loads('"' + m[-1] + '"')
+        except json.JSONDecodeError:
+            t[key] = m[-1]
+lab = " ".join((t["customTitle"] or user or t["aiTitle"] or fallback).split())
+s = re.sub(r"[^\w]+", "-", lab.lower()).strip("-_")
+if len(s) > 40:
+    s = s[:40]
+    s = s[:s.rindex("-")] if "-" in s[20:] else s
+s = s.strip("-_") or lab
+print(lab + "\t" + s)
+PY
+}
+
+wanted() {  # wanted NAME SID [LABEL SLUG]: no names given, or one of them is any of these (case-insensitive)
   ((${#names[@]} == 0)) && return 0
-  local n; for n in "${names[@]}"; do [[ $n == "$1" || ( -n ${2:-} && $n == "$2" ) ]] && return 0; done; return 1
+  local n a
+  for n in "${names[@]}"; do
+    for a in "$@"; do [[ -n $a && ${n,,} == "${a,,}" ]] && return 0; done
+  done
+  return 1
 }
 
 stop_pid() {  # SIGTERM, wait up to 10 s
@@ -87,22 +124,25 @@ PY
 ws_for() { ws_py ws "$1"; }
 ws_folders() { ws_py folders "$1"; }
 
-# tmux windows we own: name <tab> sid <tab> cwd
+# tmux windows we own: name <tab> sid <tab> cwd <tab> group <tab> window id <tab> user-given name
 phone_windows() {
-  tmux list-windows -t "$tsess" -F $'#W\t#{@sid}\t#{@cwd}\t#{@group}' 2>/dev/null || true
+  tmux list-windows -t "$tsess" -F $'#W\t#{@sid}\t#{@cwd}\t#{@group}\t#{window_id}\t#{@name}' 2>/dev/null || true
 }
 
 case $mode in
 status)
   echo "DESK (VS Code):"
-  live | while IFS=$'\t' read -r pid sid entry status st cwd name; do
+  live | while IFS=$'\t' read -r pid sid entry status st cwd name nsrc; do
     [[ $entry == claude-vscode ]] || continue
+    [[ $nsrc == user ]] && u=$name || u=""
+    IFS=$'\t' read -r name _ < <(label_of "$(transcript "$cwd" "$sid")" "$u" "$name")
     (( st >= cutoff )) || continue
     [[ -s $(transcript "$cwd" "$sid") ]] || { echo "  $name  (empty)"; continue; }
     echo "  $name  $status  ${cwd/#$HOME/~}"
   done
   echo "PHONE (tmux $tsess):"
-  phone_windows | while IFS=$'\t' read -r name sid cwd group; do
+  phone_windows | while IFS=$'\t' read -r name sid cwd group wid uname; do
+    [[ -n $sid ]] && IFS=$'\t' read -r name _ < <(label_of "$(transcript "$cwd" "$sid")" "$uname" "$name")
     st=$(live | awk -F'\t' -v s="$sid" '$2==s && $3!="claude-vscode"{print $4}')
     echo "  $name  ${st:-starting/stopped}  ${cwd/#$HOME/~}"
   done
@@ -111,32 +151,41 @@ status)
 
 phone)
   moved=0
-  while IFS=$'\t' read -r pid sid entry status st cwd name; do
+  wins=$(phone_windows | cut -f1)
+  while IFS=$'\t' read -r pid sid entry status st cwd name nsrc; do
     [[ $entry == claude-vscode ]] || continue
-    wanted "$name" "$sid" || continue
+    [[ $nsrc == user ]] && u=$name || u=""
+    IFS=$'\t' read -r lbl win < <(label_of "$(transcript "$cwd" "$sid")" "$u" "$name")
+    wanted "$name" "$sid" "$lbl" "$win" || continue
+    name=$lbl
     valid_sid "$sid" || { echo "skip  $name: odd session id"; continue; }
     ((${#names[@]})) || (( st >= cutoff )) || continue
     [[ -s $(transcript "$cwd" "$sid") ]] || { echo "skip  $name: empty"; continue; }
     if [[ $status != idle && $force == 0 ]]; then echo "skip  $name: $status (use -f to move anyway)"; continue; fi
     echo "-> phone  $name"
     stop_pid "$pid" || continue
+    # the phone shows the title; the tmux window gets its typeable form (plus the id start if that name is taken)
+    win=${win//[.:]/-}
+    grep -qxF -- "$win" <<<"$wins" && win="$win-${sid:0:4}"
+    wins+=$'\n'"$win"
     cmd="claude --resume $sid --remote-control $(printf %q "$name")"
     if tmux has-session -t "$tsess" 2>/dev/null; then
-      tmux new-window -d -t "$tsess" -n "$name" -c "$cwd" "$cmd"
+      wid=$(tmux new-window -d -P -F '#{window_id}' -t "$tsess" -n "$win" -c "$cwd" "$cmd")
     else
-      tmux new-session -d -s "$tsess" -n "$name" -c "$cwd" "$cmd"
+      wid=$(tmux new-session -d -P -F '#{window_id}' -s "$tsess" -n "$win" -c "$cwd" "$cmd")
     fi
-    tmux set-option -w -t "$tsess:$name" @sid "$sid"
-    tmux set-option -w -t "$tsess:$name" @cwd "$cwd"
+    tgt=${wid:-$tsess:$win}
+    tmux set-option -w -t "$tgt" @sid "$sid"
+    tmux set-option -w -t "$tgt" @cwd "$cwd"
     ok=0
     for _ in $(seq 20); do   # wait up to ~20 s for Remote Control to come up
       sleep 1
-      link=$(tmux capture-pane -p -J -t "$tsess:$name" 2>/dev/null | grep -o 'https://claude.ai/code/session_[A-Za-z0-9]*' | tail -1)
+      link=$(tmux capture-pane -p -J -t "$tgt" 2>/dev/null | grep -o 'https://claude.ai/code/session_[A-Za-z0-9]*' | tail -1)
       [[ -n $link ]] && { echo "   live: $link"; ok=1; break; }
     done
     if ((ok == 0)); then
       echo "   ! not live yet; its screen shows:"
-      tmux capture-pane -p -t "$tsess:$name" | grep -v '^\s*$' | tail -8 | sed 's/^/     /'
+      tmux capture-pane -p -t "$tgt" | grep -v '^\s*$' | tail -8 | sed 's/^/     /'
       echo "   (tmux attach -t $tsess to answer it, Ctrl-b d to leave)"
     fi
     moved=$((moved + 1))
@@ -156,9 +205,12 @@ desk)
   herefolders=""
   ((here)) && herefolders=$(ws_folders "$PWD")
   moved=0
-  while IFS=$'\t' read -r name sid cwd group; do
+  while IFS=$'\t' read -r name sid cwd group wid uname; do
     [[ -n $sid ]] || continue
-    wanted "$name" "$sid" || continue
+    IFS=$'\t' read -r lbl slg < <(label_of "$(transcript "$cwd" "$sid")" "$uname" "$name")
+    wanted "$name" "$sid" "$lbl" "$slg" || continue
+    tgt=${wid:-$tsess:$name}
+    name=$lbl
     valid_sid "$sid" || { echo "skip  $name: odd session id"; continue; }
     if ((here)) && ! grep -qxF "$(realpath "$cwd")" <<<"$herefolders"; then continue; fi
     ppid_=$(live | awk -F'\t' -v s="$sid" '$2==s && $3!="claude-vscode"{print $1"\t"$4}')
@@ -166,7 +218,7 @@ desk)
     if [[ -n $rpid && $st != idle && $force == 0 ]]; then echo "skip  $name: $st (use -f to move anyway)"; continue; fi
     echo "-> desk   $name"
     [[ -n $rpid ]] && stop_pid "$rpid"
-    tmux kill-window -t "$tsess:$name" 2>/dev/null
+    tmux kill-window -t "$tgt" 2>/dev/null
     ws=$(ws_for "$cwd")
     if [[ -n $ws ]]; then
       code "$ws" >/dev/null 2>&1                    # brings that workspace's window forward (opens it if closed)
