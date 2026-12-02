@@ -14,6 +14,7 @@ agentferry \- docker-style control of Claude Code sessions (desk = VS Code tab, 
 \fBagentferry stop\fR \fIname\fR
 \fBagentferry phone\fR|\fBdesk\fR [\fIname\fR...]
 \fBagentferry cloud\fR [\fB\-f\fR] \fIname\fR... | \fB\-\-forget\fR \fIname\fR...
+\fBagentferry events\fR [\-n \fIN\fR] [\-f] [\-\-json]
 \fBagentferry help\fR
 .fi
 .SH COMMANDS
@@ -76,6 +77,12 @@ but only the ones agentferry started: Claude Code has no command that lists clou
 .TP
 .BI "cloud \-\-forget " name...
 Remove a cloud session from agentferry's list (~/.local/state/agentferry/cloud.json). The session itself stays on claude.ai/code.
+.TP
+.BI "events [\-n " N "] [\-f] [\-\-json]"
+What was done, newest last (default 20): every click in the VS Code extension, in any window (the list shown, the
+pick, cancels, the command run, its exit code and time, how it ended and why), and \fBphone\fR, \fBdesk\fR and
+\fBcloud\fR run from a terminal. \fB\-f\fR follows new events live; \fB\-\-json\fR prints the raw lines. Lines
+marked \fB!!\fR are errors, \fB!\fR warnings. The journal holds ids, session names and outcomes, never message text.
 .PP
 \fIname\fR is what \fBagentferry ps\fR shows; a unique prefix or a session id also works (\fBagentferry logs 3d\fR).
 .SH EXAMPLES
@@ -89,6 +96,7 @@ cd ~/Projects/myapp && agentferry run \-g design \-n "login fix"
 cd ~/Projects/api && agentferry bugfix ~/.local/share/claude-prompts/bugfix.md
 agentferry logs myapp-ec \-n 3
 agentferry desk bugfix
+agentferry events \-f                        # watch what the VS Code buttons do
 .fi
 .SH NOTES
 VS Code groups can only be changed inside VS Code (Command Palette \-> Claude Code: Add Session Tab to Group);
@@ -96,7 +104,8 @@ VS Code groups can only be changed inside VS Code (Command Palette \-> Claude Co
 Groups belong to the folder they were made in (a group made in ~/Projects/webapp lists only that folder's sessions).
 .SH FILES
 ~/.local/bin/agentferry, ~/.claude/sessions/*.json (live registry), ~/.local/share/claude-prompts/,
-~/.config/Code/User/globalStorage/state.vscdb (read only), ~/.local/state/agentferry/cloud.json (cloud sessions agentferry started).
+~/.config/Code/User/globalStorage/state.vscdb (read only), ~/.local/state/agentferry/cloud.json (cloud sessions agentferry started),
+~/.local/state/agentferry/events.jsonl (event journal, rotated to events.jsonl.1 at 1 MB).
 AGENTFERRY_PROJECTS_DIR (default ~/Projects) is where \fBagentferry new\fR looks for projects.
 .SH SEE ALSO
 .BR agentferry-handoff (1),

@@ -275,6 +275,65 @@ class AgentferryCLI(unittest.TestCase):
         self.assertTrue((self.fh.state / "ccr").exists())
 
 
+class Events(unittest.TestCase):
+    """agentferry events: the journal the VS Code extension and terminal moves write."""
+
+    def setUp(self):
+        self.fh = FakeHome()
+        self.addCleanup(self.fh.close)
+        self.journal = self.fh.state / "agentferry" / "events.jsonl"
+
+    def write(self, events, path=None):
+        path = path or self.journal
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as f:
+            for e in events:
+                f.write(json.dumps(e) + "\n")
+
+    def test_empty(self):
+        r = run(["events"], self.fh)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no events yet", r.stdout)
+
+    def test_lines_levels_and_bad_lines(self):
+        self.write([
+            {"ts": "2026-12-02T08:00:00.000Z", "src": "vscode", "window": "myapp", "pid": 1, "action": "a.1",
+             "cmd": "handoff", "event": "end cancelled", "why": "list closed without a pick"},
+            {"ts": "2026-12-02T08:00:01.000Z", "src": "vscode", "window": "w", "pid": 1, "action": "a.2",
+             "cmd": "sendPhone", "event": "end failed", "level": "error", "why": "skip x: busy"},
+        ])
+        with self.journal.open("a") as f:
+            f.write("not json\n[1,2]\n")
+        r = run(["events"], self.fh)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(len(lines), 2, r.stdout)
+        self.assertIn("[a.1] handoff: end cancelled", lines[0])
+        self.assertIn('why="list closed without a pick"', lines[0])
+        self.assertIn("!! ", lines[1])
+        raw = run(["events", "--json", "-n", "1"], self.fh).stdout.splitlines()
+        self.assertEqual(json.loads(raw[0])["action"], "a.2")
+
+    def test_reads_rotated_file_for_older_events(self):
+        old = self.journal.with_name("events.jsonl.1")
+        self.write([{"ts": "2026-12-01T00:00:00Z", "cmd": "c", "event": "old"}], old)
+        self.write([{"ts": "2026-12-02T00:00:00Z", "cmd": "c", "event": "new"}])
+        out = run(["events", "-n", "5"], self.fh).stdout
+        self.assertLess(out.index("c: old"), out.index("c: new"))
+
+    def test_usage(self):
+        for bad in (["-n", "x"], ["extra"], ["-n"]):
+            self.assertEqual(run(["events", *bad], self.fh).returncode, 2, bad)
+
+    def test_terminal_moves_are_recorded(self):
+        proj = str(self.fh.home / "p")
+        self.fh.session(SID1, "p-39", proj, ai_title="Some title")
+        run(["phone", "Some title"], self.fh)
+        ev = [json.loads(line) for line in self.journal.read_text().splitlines()]
+        self.assertEqual(ev[-1]["src"], "cli")
+        self.assertEqual((ev[-1]["cmd"], ev[-1]["event"]), ("phone", "run"))
+
+
 class HandoffCLI(unittest.TestCase):
     def setUp(self):
         self.fh = FakeHome()

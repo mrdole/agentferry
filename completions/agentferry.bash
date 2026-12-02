@@ -3,7 +3,7 @@ _agentferry_names() { agentferry ps --format '{{.Name}}' 2>/dev/null; }
 
 _agentferry() {
   local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
-  local cmds="ps new run groups ls logs inspect attach stop phone desk help --version"
+  local cmds="ps new run groups ls logs inspect attach stop phone desk cloud events help --version"
   if (( COMP_CWORD == 1 )); then
     mapfile -t COMPREPLY < <(compgen -W "$cmds" -- "$cur"); return
   fi
@@ -29,6 +29,8 @@ _agentferry() {
          esac ;;
     logs) [[ $prev == -n ]] && return
           mapfile -t COMPREPLY < <(compgen -W "$(_agentferry_names) -n --full" -- "$cur") ;;
+    events) [[ $prev == -n ]] && return
+            mapfile -t COMPREPLY < <(compgen -W "-n -f --follow --json" -- "$cur") ;;
     inspect|attach|stop|phone) mapfile -t COMPREPLY < <(compgen -W "$(_agentferry_names)" -- "$cur") ;;
     desk) mapfile -t COMPREPLY < <(compgen -W "$(_agentferry_names) --here -f" -- "$cur") ;;
   esac

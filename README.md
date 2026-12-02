@@ -25,6 +25,7 @@ myapp-ec        desk      idle    design   myapp         2h00m
 | `agentferry run [-g GROUP] [-n NAME] [-p FILE]` | the same in the current folder (`agentferry` alone asks) |
 | `agentferry groups` | VS Code Claude session groups per folder |
 | `agentferry logs NAME [-n N] [--full]` | last messages of a conversation |
+| `agentferry events [-n N] [-f] [--json]` | what the VS Code buttons (every window) and terminal moves did: picks, cancels, commands, exit codes, errors; `-f` follows live |
 | `agentferry inspect NAME` | one session as JSON |
 | `agentferry attach` / `stop NAME` | a phone session's tmux window |
 | `agentferry phone` / `desk [NAME..]` | hand off (runs `agentferry-handoff`) |
@@ -91,5 +92,8 @@ Exit codes: 0 ok, 1 runtime error (no such session, VS Code not running), 2 usag
 
 - The first terminal `claude` run on a machine shows a one-time theme picker + notice; a phone session sits there
   until someone answers it (`agentferry attach NAME`). `agentferry run` and `agentferry-handoff phone` print the screen when that happens.
+  Claude Code's occasional one-time notices (a changed default, with a choice to make) block it the same way.
+- A button that seems to do nothing: `agentferry events` says what happened (usually the list closed or the
+  still-working question was dismissed).
 - After `agentferry-handoff phone` the old VS Code tab is stale: close it, don't type in it (that would fork the conversation).
 - A session started in some other tmux session shows as `terminal`, not `phone`; `agentferry attach` only knows `rc-resumed`.

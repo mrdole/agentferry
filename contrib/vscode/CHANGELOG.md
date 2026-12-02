@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.0 (2026-12-02)
+See what a click did, including the ones that end without a message.
+- The **agentferry** output channel is now a log channel: timestamps and levels, `Developer: Set Log Level`, saved
+  in the window's logs folder. Each click gets an action id; the log shows the list being shown, the pick, the
+  still-working question and its answer, the command run with its exit code and time, and how it ended.
+- When a send ends without moving anything (list closed, warning dismissed), the status bar says so for a few seconds.
+- Unexpected errors in a command are logged with their stack and shown, not lost.
+- The session list's refresh errors are logged once (not every refresh), and the `?` in the status bar opens the log.
+- New event journal `~/.local/state/agentferry/events.jsonl`, shared by every VS Code window and by `agentferry
+  phone|desk|cloud` from a terminal (ids, names, outcomes; never message text). `agentferry events [-n N] [-f] [--json]`
+  shows it and follows it live. Turn it off with `agentferry.eventLog`.
+- New commands: **agentferry: Show log** and **agentferry: Copy debug info** (versions, settings and this window's
+  recent events, for a bug report; copied to the clipboard, not sent anywhere). Both are in the Where list's `...` menu.
+
 ## 0.5.2 (2026-12-01)
 Sessions are named after their titles.
 - `agentferry ps`, the handoff and the phone now use the conversation's title (a /rename title, a name you gave,

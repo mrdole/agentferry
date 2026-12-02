@@ -21,6 +21,8 @@
   agentferry cloud [-f] NAME..             move desk/phone sessions to Claude Code on the web: a NEW cloud session started
                                     with a summary of the conversation (the history stays here); the local copy stops
   agentferry cloud --forget NAME..         drop a cloud session from agentferry's list (agentferry can only list the ones it started)
+  agentferry events [-n N] [-f] [--json]   what the VS Code extension (every window) and terminal moves did: clicks,
+                                    cancels, the commands run, exit codes, errors; -f follows live
   agentferry help | --version              this text (`man agentferry` for the long version) | version
 NAME = what `agentferry ps` shows (myapp-ec, notes-94, ...); a unique prefix or the session id works too.
 """
@@ -40,7 +42,7 @@ def env(name, default=None):
     """AGENTFERRY_<name>, or the old CCR_<name> from before the rename."""
     return os.environ.get(f"AGENTFERRY_{name}") or os.environ.get(f"CCR_{name}") or default
 
-__version__ = "0.5.2"
+__version__ = "0.6.0"
 
 HOME = Path.home()
 CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
@@ -49,7 +51,7 @@ PROJECTS = CLAUDE / "projects"
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
 VSDB = Path(env("VSCODE_DB") or XDG_CONFIG / "Code/User/globalStorage/state.vscdb")
 TSESS = env("TMUX_SESSION", "rc-resumed")
-SUBCMDS = {"ps", "run", "cloud", "new", "groups", "ls", "list", "logs", "inspect", "attach", "stop", "phone", "desk", "help",
+SUBCMDS = {"ps", "run", "cloud", "new", "groups", "ls", "list", "logs", "inspect", "attach", "stop", "phone", "desk", "events", "help",
            "-h", "--help", "-V", "--version"}
 
 
@@ -243,6 +245,24 @@ if _OLD_STATE.is_dir() and not STATE.exists():
     except OSError:
         pass
 CLOUD = STATE / "cloud.json"
+# Event journal: one JSON object per line, written by the VS Code extension (every window) and by the
+# moves run here. `agentferry events` reads it. Rotated to events.jsonl.1 at 1 MB; never holds message text.
+EVENTS = STATE / "events.jsonl"
+EVENTS_MAX = 1 << 20
+
+
+def record_event(**fields):
+    """Append one event; a full disk or read-only home never stops a move."""
+    try:
+        from datetime import datetime, timezone
+        STATE.mkdir(parents=True, exist_ok=True)
+        if EVENTS.exists() and EVENTS.stat().st_size > EVENTS_MAX:
+            EVENTS.replace(EVENTS.with_name(EVENTS.name + ".1"))
+        ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        with EVENTS.open("a") as f:
+            f.write(json.dumps({"ts": ts, "src": "cli", "pid": os.getpid(), **fields}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def cloud_load():
@@ -773,6 +793,88 @@ def cmd_stop(args):
     print(f"stopped {s['Name']} (conversation {s['ID']} kept; reopen it in VS Code's history or: claude --resume {s['ID']})")
 
 
+EVENT_KEYS = ("ts", "src", "window", "pid", "action", "cmd", "event", "level")
+
+
+def event_line(e):
+    from datetime import datetime
+    try:
+        t = datetime.fromisoformat(str(e.get("ts", "")).replace("Z", "+00:00")).astimezone().strftime("%m-%d %H:%M:%S")
+    except ValueError:
+        t = str(e.get("ts", ""))[:19]
+    where = e.get("window") or e.get("src", "?")
+    rest = " ".join(f"{k}={json.dumps(v, ensure_ascii=False) if not isinstance(v, str) or ' ' in v or not v else v}"
+                    for k, v in e.items() if k not in EVENT_KEYS)
+    mark = {"error": "!! ", "warn": "!  "}.get(e.get("level"), "   ")
+    act = f"[{e['action']}] " if e.get("action") else ""
+    return f"{t} {mark}{where:<18.18} {act}{e.get('cmd', '')}: {e.get('event', '')}{('  ' + rest) if rest else ''}"
+
+
+def read_events(path):
+    out = []
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
+def cmd_events(args):
+    opts, pos = parse_opts(args, {"-n": "n", "-f": None, "--follow": None, "--json": None})
+    try:
+        n = int(opts.get("n") or 20)
+    except ValueError:
+        n = -1
+    if pos or n < 0:
+        die("usage: agentferry events [-n N] [-f] [--json]", 2)
+    follow = opts.get("-f") or opts.get("--follow")
+    show = (lambda e: print(json.dumps(e, ensure_ascii=False))) if opts.get("--json") else (lambda e: print(event_line(e)))
+    evs = read_events(EVENTS)
+    if len(evs) < n:
+        evs = read_events(EVENTS.with_name(EVENTS.name + ".1")) + evs
+    if not evs and not follow:
+        print(f"no events yet ({EVENTS})")
+        return
+    for e in evs[-n:] if n > 0 else []:
+        show(e)
+    if not follow:
+        return
+    sys.stdout.flush()
+    pos = EVENTS.stat().st_size if EVENTS.exists() else 0
+    ino = EVENTS.stat().st_ino if EVENTS.exists() else None
+    buf = ""
+    while True:
+        time.sleep(0.5)
+        try:
+            st = EVENTS.stat()
+        except OSError:
+            continue
+        if st.st_ino != ino or st.st_size < pos:   # rotated or truncated
+            ino, pos, buf = st.st_ino, 0, ""
+        if st.st_size == pos:
+            continue
+        with EVENTS.open(errors="replace") as f:
+            f.seek(pos)
+            buf += f.read()
+            pos = f.tell()
+        *done, buf = buf.split("\n")
+        for line in done:
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(e, dict):
+                show(e)
+        sys.stdout.flush()
+
+
 def main():
     argv = sys.argv[1:]
     if not argv:
@@ -786,6 +888,8 @@ def main():
     if c in ("-V", "--version"):
         print(f"agentferry {__version__}")
         return
+    if c in ("phone", "desk", "cloud"):
+        record_event(cmd=c, event="run", args=rest)
     if c == "desk":
         return cmd_desk(rest)
     if c == "phone":
@@ -795,7 +899,7 @@ def main():
                 "Use `agentferry desk` to pull one back.")
         exec_handoff([c, *[n for n in rest if n.startswith("-")], *[x["ID"] for x in found]])
     {"ps": cmd_ps, "run": cmd_run, "new": cmd_new, "groups": cmd_groups, "ls": cmd_groups, "list": cmd_groups, "logs": cmd_logs,
-     "inspect": cmd_inspect, "attach": cmd_attach, "stop": cmd_stop, "cloud": cmd_cloud}[c](rest)
+     "inspect": cmd_inspect, "attach": cmd_attach, "stop": cmd_stop, "cloud": cmd_cloud, "events": cmd_events}[c](rest)
 
 
 if __name__ == "__main__":
