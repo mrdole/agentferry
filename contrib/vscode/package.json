@@ -2,7 +2,7 @@
   "name": "agentferry",
   "displayName": "agentferry: move Claude Code sessions between desk, phone and cloud",
   "description": "Unofficial, not affiliated with Anthropic. Moves Claude Code sessions between VS Code tabs, the Claude phone app (Remote Control) and Claude Code on the web, from a list with lights and take-back buttons. Linux; needs tmux, jq, python3.",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "publisher": "mrdole",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -78,6 +78,18 @@
         "title": "Refresh",
         "category": "agentferry",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "agentferry.showLog",
+        "title": "Show log",
+        "category": "agentferry",
+        "icon": "$(output)"
+      },
+      {
+        "command": "agentferry.copyDebugInfo",
+        "title": "Copy debug info (for a bug report)",
+        "category": "agentferry",
+        "icon": "$(bug)"
       }
     ],
     "views": {
@@ -111,6 +123,16 @@
           "command": "agentferry.refresh",
           "when": "view == agentferryWhere",
           "group": "navigation@2"
+        },
+        {
+          "command": "agentferry.showLog",
+          "when": "view == agentferryWhere",
+          "group": "9_debug@0"
+        },
+        {
+          "command": "agentferry.copyDebugInfo",
+          "when": "view == agentferryWhere",
+          "group": "9_debug@1"
         }
       ],
       "view/item/context": [
@@ -239,6 +261,11 @@
           "default": 15,
           "minimum": 5,
           "description": "How often the On the phone list and the status bar count refresh."
+        },
+        "agentferry.eventLog": {
+          "type": "boolean",
+          "default": true,
+          "description": "Write what each click did (picks, cancels, commands run, exit codes, errors; never message text) to ~/.local/state/agentferry/events.jsonl, shared by every window. Read it with `agentferry events -f`. The agentferry Output log is kept either way."
         }
       }
     }

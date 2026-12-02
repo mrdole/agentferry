@@ -14,7 +14,7 @@
 # placeholder names (myapp-ec) or full session ids.
 set -uo pipefail
 
-HANDOFF_VERSION=0.5.2
+HANDOFF_VERSION=0.6.0
 reg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions
 tsess=${AGENTFERRY_TMUX_SESSION:-${CCR_TMUX_SESSION:-rc-resumed}}
 hours=${HANDOFF_HOURS:-12}

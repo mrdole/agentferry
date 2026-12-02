@@ -3,10 +3,13 @@
 // Not affiliated with Anthropic.
 const vscode = require("vscode");
 const { execFile } = require("child_process");
+const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
-let out, tree, view, status;
+// log: VS Code's LogOutputChannel (View -> Output -> agentferry; level via "Developer: Set Log Level";
+// also saved in the window's logs folder). The event journal (below) is the same story across windows.
+let log, tree, view, status, extVersion = "?";
 let phone = []; // phone sessions from the last refresh
 
 const cfg = (k, d) => vscode.workspace.getConfiguration("agentferry").get(k, d);
@@ -22,15 +25,92 @@ const nameOf = (s) => s.Title || s.Name;
 
 let extDir = "";
 
+// ---- event journal and action tracking ----------------------------------------------------------
+// Every click is an "action" with an id; each step goes to the log and, as one JSON line, to
+// $XDG_STATE_HOME/agentferry/events.jsonl, shared by all windows and the CLI (`agentferry events -f`).
+// Ids, names and outcomes only: never message text.
+const JOURNAL_MAX = 1 << 20;
+const stateDir = () => path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agentferry");
+const journalPath = () => path.join(stateDir(), "events.jsonl");
+const windowName = () => vscode.workspace.name || "(no folder)";
+
+function journal(fields) {
+  if (!cfg("eventLog", true)) return;
+  try {
+    fs.mkdirSync(stateDir(), { recursive: true });
+    const f = journalPath();
+    try {
+      if (fs.statSync(f).size > JOURNAL_MAX) fs.renameSync(f, `${f}.1`);
+    } catch {}
+    const ev = { ts: new Date().toISOString(), src: "vscode", window: windowName(), pid: process.pid, ...fields };
+    fs.appendFileSync(f, JSON.stringify(ev) + "\n");
+  } catch (e) {
+    log.debug(`event journal not written: ${e.message}`);
+  }
+}
+
+const show = (d) =>
+  Object.entries(d)
+    .filter(([, v]) => v !== undefined && v !== "")
+    .map(([k, v]) => ` ${k}=${typeof v === "string" ? v : JSON.stringify(v)}`)
+    .join("");
+
+let seq = 0;
+// outcome: moved | partial | failed | cancelled | nothing | crashed | done
+function startAction(cmd, detail = {}) {
+  const id = `${process.pid.toString(36)}.${(++seq).toString(36)}`;
+  const t0 = Date.now();
+  let ended = false;
+  const a = {
+    id,
+    step(event, d = {}, level = "info") {
+      log[level](`[${id}] ${cmd}: ${event}${show(d)}`);
+      journal({ action: id, cmd, event, ...(level === "info" ? {} : { level }), ...d });
+    },
+    end(outcome, d = {}) {
+      if (ended) return;
+      ended = true;
+      const level = outcome === "failed" || outcome === "crashed" ? "error" : outcome === "partial" ? "warn" : "info";
+      a.step(`end ${outcome}`, { ms: Date.now() - t0, ...d }, level);
+      if (outcome === "cancelled" || outcome === "nothing")
+        vscode.window.setStatusBarMessage(`$(circle-slash) agentferry: nothing moved (${d.why || outcome})`, 8000);
+    },
+  };
+  a.step("start", detail);
+  return a;
+}
+
+// Wrap a command: an unexpected exception is logged with its stack and shown, never swallowed.
+function guarded(cmd, fn) {
+  return async (...args) => {
+    const a = startAction(cmd, { from: args[0] && args[0].s ? "where-list" : args.length ? "menu" : "palette" });
+    try {
+      await fn(a, ...args);
+      a.end("done"); // no-op when fn already recorded how it ended
+    } catch (e) {
+      log.error(`[${a.id}] ${cmd} crashed: ${(e && e.stack) || e}`);
+      a.end("crashed", { error: String((e && e.message) || e) });
+      const b = await vscode.window.showErrorMessage(`agentferry ${cmd}: ${(e && e.message) || e}`, "Show log");
+      if (b) log.show(true);
+    }
+  };
+}
+
 // The bundled agentferry (bin/agentferry next to this file) unless agentferry.path names another one.
 function agentferry(args) {
   const custom = customPath();
   const env = { ...process.env, PATH: `${process.env.PATH || ""}:${path.join(os.homedir(), ".local/bin")}` };
   const [file, argv] = custom ? [custom, args] : ["python3", [path.join(extDir, "bin", "agentferry"), ...args]];
+  const t0 = Date.now();
   return new Promise((resolve) => {
-    execFile(file, argv, { env, timeout: 360_000, maxBuffer: 4 << 20 }, (err, stdout, stderr) =>
-      resolve({ code: err ? (typeof err.code === "number" ? err.code : 1) : 0, text: `${stdout}${stderr}`.trim(), err })
-    );
+    execFile(file, argv, { env, timeout: 360_000, maxBuffer: 4 << 20 }, (err, stdout, stderr) => {
+      const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
+      const why = err && (err.killed ? "timed out" : typeof err.code === "string" ? err.code : "");
+      const ms = Date.now() - t0;
+      (code ? log.warn : log.trace).call(log, `exec ${file === "python3" ? "agentferry" : file} ${args.join(" ")} -> ${code}${why ? ` (${why})` : ""} in ${ms} ms`);
+      if (stderr && stderr.trim()) log.debug(`stderr: ${stderr.trim()}`);
+      resolve({ code, text: `${stdout}${stderr}`.trim(), err, ms, why });
+    });
   });
 }
 
@@ -46,8 +126,11 @@ function checkNeeds() {
   for (const tool of ["python3", "tmux", "jq", "claude"])
     execFile("sh", ["-c", `command -v ${tool}`], { env }, (err) => {
       if (err) missing.push(tool);
-      if (--left === 0 && missing.length)
+      if (--left === 0 && missing.length) {
+        log.warn(`missing on PATH: ${missing.join(", ")}`);
+        journal({ cmd: "startup", event: "missing tools", level: "warn", missing });
         vscode.window.showWarningMessage(`agentferry needs ${missing.join(", ")} on PATH for moving sessions.`);
+      }
     });
 }
 
@@ -140,15 +223,29 @@ class WhereTree {
   }
 }
 
+let lastRefreshError = "";
 async function refresh() {
   let all;
   try {
     all = await sessions();
   } catch (e) {
+    const msg = String(e.message || e);
+    if (msg !== lastRefreshError) {   // the list refreshes every few seconds: log a failure once, not each time
+      log.error(`refresh failed: ${msg}`);
+      journal({ cmd: "refresh", event: "failed", level: "error", error: msg.slice(0, 500) });
+    }
+    lastRefreshError = msg;
     status.text = "$(device-mobile) ?";
-    status.tooltip = String(e.message || e);
+    status.tooltip = `${msg}\n\nClick for the agentferry log`;
+    status.command = "agentferry.showLog";
     status.show();
     return null;
+  }
+  if (lastRefreshError) {
+    log.info("refresh works again");
+    journal({ cmd: "refresh", event: "recovered" });
+    lastRefreshError = "";
+    status.command = "agentferryWhere.focus";
   }
   const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
   const desk = all.filter((s) => s.Where === "desk" && s.Status !== "empty");
@@ -174,7 +271,7 @@ async function refresh() {
 }
 
 // ---- moving -----------------------------------------------------------------------------------
-async function move(dir, list, all, force) {
+async function move(a, dir, list, all, force) {
   const ids = list.map((s) => s.ID);
   const args = [dir, ...(force ? ["-f"] : []), ...ids];
   const label = list.length === 1 ? nameOf(list[0]) : `${list.length} sessions`;
@@ -184,47 +281,56 @@ async function move(dir, list, all, force) {
     { location: vscode.ProgressLocation.Notification, title: `agentferry: ${verb}: ${label}` },
     () => agentferry(args)
   );
-  out.appendLine(`$ agentferry ${args.join(" ")}\n${res.text}\n`);
   const movedN = (res.text.match(/^-> (phone|desk)/gm) || []).length;
   const skips = res.text.split("\n").filter((l) => /^skip /.test(l));
+  a.step("ran", { args: args.join(" "), code: res.code, ms: res.ms, moved: movedN, skipped: skips.length, why: res.why }, res.code ? "warn" : "info");
+  log.info(`[${a.id}] output:\n${res.text}`);
   await refresh();
   return { res, movedN, skips };
 }
 
-async function confirmBusy(list) {
+async function confirmBusy(a, list) {
   const busy = list.filter((s) => !["idle", "starting/exited", "cloud"].includes(s.Status));
   if (!busy.length) return { ok: true, force: false };
+  a.step("asked: still working, move anyway?", { busy: busy.map(nameOf) });
   const go = await vscode.window.showWarningMessage(
     `${busy.map(nameOf).join(", ")} ${busy.length > 1 ? "are" : "is"} still working. Moving now cuts off that turn.`,
     { modal: true },
     "Move anyway",
     ...(list.length > busy.length ? ["Only the idle ones"] : [])
   );
+  a.step("answer", { choice: go || "dismissed" });
   if (go === "Move anyway") return { ok: true, force: true };
   if (go === "Only the idle ones") return { ok: true, force: false };
+  a.end("cancelled", { why: "busy warning dismissed" });
   return { ok: false };
 }
 
-function report(dir, list, r) {
+function report(a, dir, list, r) {
   const { res, movedN, skips } = r;
   if (!movedN) {
+    const why = skips[0] || res.text.split("\n").pop() || res.text || `exit ${res.code}`;
+    a.end("failed", { why });
     vscode.window
-      .showErrorMessage(`agentferry ${dir} didn't move it: ${skips[0] || res.text.split("\n").pop() || res.text}`, "Show output")
-      .then((b) => b && out.show(true));
+      .showErrorMessage(`agentferry ${dir} didn't move it: ${why}`, "Show log")
+      .then((b) => b && log.show(true));
     return false;
   }
-  if (skips.length)
+  if (skips.length) {
+    a.end("partial", { moved: movedN, skips });
     vscode.window
-      .showWarningMessage(`Moved ${movedN}; ${skips.length} skipped (${skips.join("; ")})`, "Show output")
-      .then((b) => b && out.show(true));
+      .showWarningMessage(`Moved ${movedN}; ${skips.length} skipped (${skips.join("; ")})`, "Show log")
+      .then((b) => b && log.show(true));
+  } else a.end("moved", { moved: movedN, to: dir });
   return true;
 }
 
-async function sendToPhone(s, all) {
-  const c = await confirmBusy([s]);
+async function sendToPhone(a, s, all) {
+  a.step("send to phone", { session: nameOf(s), id: s.ID, status: s.Status });
+  const c = await confirmBusy(a, [s]);
   if (!c.ok) return;
-  const r = await move("phone", [s], all, c.force);
-  if (!report("phone", [s], r)) return;
+  const r = await move(a, "phone", [s], all, c.force);
+  if (!report(a, "phone", [s], r)) return;
   let closed = 0;
   if (cfg("closeTabOnSend", true)) closed = await closeTabsFor(s, all);
   const link = (r.res.text.match(/https:\/\/claude\.ai\/code\/session_[A-Za-z0-9]+/) || [])[0];
@@ -235,11 +341,12 @@ async function sendToPhone(s, all) {
   if (b === "Copy link") vscode.env.clipboard.writeText(link);
 }
 
-async function takeBack(list, all) {
-  const c = await confirmBusy(list);
+async function takeBack(a, list, all) {
+  a.step("take back", { sessions: list.map(nameOf) });
+  const c = await confirmBusy(a, list);
   if (!c.ok) return;
-  const r = await move("desk", list, all, c.force);
-  if (!report("desk", list, r)) return;
+  const r = await move(a, "desk", list, all, c.force);
+  if (!report(a, "desk", list, r)) return;
   const groups = [...new Set(list.map((s) => s.Group).filter(Boolean))];
   vscode.window.showInformationMessage(
     `Back on the desk: ${r.movedN === 1 ? nameOf(list[0]) : `${r.movedN} sessions`}.` +
@@ -248,12 +355,13 @@ async function takeBack(list, all) {
 }
 
 // ---- commands ---------------------------------------------------------------------------------
-async function handoff() {
+async function handoff(a) {
   let all;
   try {
     all = await sessions();
   } catch (e) {
-    vscode.window.showErrorMessage(String(e.message || e));
+    a.end("failed", { why: String(e.message || e) });
+    vscode.window.showErrorMessage(String(e.message || e), "Show log").then((b) => b && log.show(true));
     return;
   }
   const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
@@ -276,7 +384,11 @@ async function handoff() {
       };
     })
     .sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label));
-  if (!items.length) return vscode.window.showInformationMessage("agentferry: no desk or phone sessions to move.");
+  if (!items.length) {
+    a.end("nothing", { why: "no sessions to move", seen: all.length });
+    return vscode.window.showInformationMessage("agentferry: no desk or phone sessions to move.");
+  }
+  a.step("picker shown", { items: items.length, thisTab: tabLabel || "" });
   const shown = [];
   let last = "";
   for (const it of items) {
@@ -291,31 +403,40 @@ async function handoff() {
     matchOnDescription: true,
     matchOnDetail: true,
   });
-  if (!pick || !pick.s) return;
-  if (pick.toPhone) await sendToPhone(pick.s, all);
-  else await takeBack([pick.s], all);
+  if (!pick || !pick.s) return a.end("cancelled", { why: "list closed without a pick" });
+  a.step("picked", { session: nameOf(pick.s), to: pick.toPhone ? "phone" : "desk" });
+  if (pick.toPhone) await sendToPhone(a, pick.s, all);
+  else await takeBack(a, [pick.s], all);
 }
 
-async function takeBackItem(n) {
+async function takeBackItem(a, n) {
   const all = await refresh();
   const cur = all && all.find((x) => x.ID === (n && n.s && n.s.ID));
-  if (!cur || !["phone", "cloud"].includes(cur.Where))
+  if (!cur || !["phone", "cloud"].includes(cur.Where)) {
+    a.end("nothing", { why: all ? "no longer on the phone or in the cloud" : "session list failed" });
     return vscode.window.showInformationMessage("agentferry: that session is no longer on the phone or in the cloud.");
-  await takeBack([cur], all);
+  }
+  await takeBack(a, [cur], all);
 }
 
-async function sendPhoneItem(n) {
+async function sendPhoneItem(a, n) {
   const all = await refresh();
   const cur = all && all.find((x) => x.ID === (n && n.s && n.s.ID));
-  if (!cur || cur.Where !== "desk") return vscode.window.showInformationMessage("agentferry: that session is no longer a local tab.");
-  await sendToPhone(cur, all);
+  if (!cur || cur.Where !== "desk") {
+    a.end("nothing", { why: all ? "no longer a local tab" : "session list failed" });
+    return vscode.window.showInformationMessage("agentferry: that session is no longer a local tab.");
+  }
+  await sendToPhone(a, cur, all);
 }
 
-async function sendCloudItem(n) {
+async function sendCloudItem(a, n) {
   const all = await refresh();
   const cur = all && all.find((x) => x.ID === (n && n.s && n.s.ID));
-  if (!cur || !["desk", "phone"].includes(cur.Where))
+  if (!cur || !["desk", "phone"].includes(cur.Where)) {
+    a.end("nothing", { why: all ? "no longer local or on the phone" : "session list failed" });
     return vscode.window.showInformationMessage("agentferry: that session is no longer local or on the phone.");
+  }
+  a.step("move to cloud", { session: nameOf(cur), id: cur.ID, from: cur.Where });
   const go = await vscode.window.showWarningMessage(
     `Move "${nameOf(cur)}" to the cloud?`,
     {
@@ -327,24 +448,25 @@ async function sendCloudItem(n) {
     },
     "Move to cloud"
   );
-  if (go !== "Move to cloud") return;
-  const c = await confirmBusy([cur]);
+  if (go !== "Move to cloud") return a.end("cancelled", { why: "cloud question dismissed" });
+  const c = await confirmBusy(a, [cur]);
   if (!c.ok) return;
   const r = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: `agentferry: Moving to the cloud: ${nameOf(cur)}` },
     () => agentferry(["cloud", ...(c.force ? ["-f"] : []), cur.ID])
   );
-  out.appendLine(`$ agentferry cloud ${cur.ID}\n${r.text}\n`);
+  a.step("ran", { args: `cloud ${cur.ID}`, code: r.code, ms: r.ms, why: r.why }, r.code ? "warn" : "info");
+  log.info(`[${a.id}] output:\n${r.text}`);
   await refresh();
   const link = (r.text.match(/https:\/\/claude\.ai\/code\/session_[A-Za-z0-9]+/) || [])[0];
   if (r.code !== 0 || !link) {
-    const b = await vscode.window.showErrorMessage(
-      `agentferry cloud didn't move it: ${r.text.split("\n").find((l) => /skip|!/.test(l)) || r.text.slice(0, 200)}`,
-      "Show output"
-    );
-    if (b) out.show(true);
+    const why = r.text.split("\n").find((l) => /skip|!/.test(l)) || r.text.slice(0, 200) || `exit ${r.code}`;
+    a.end("failed", { why });
+    const b = await vscode.window.showErrorMessage(`agentferry cloud didn't move it: ${why}`, "Show log");
+    if (b) log.show(true);
     return;
   }
+  a.end("moved", { to: "cloud" });
   if (cfg("closeTabOnSend", true) && cur.Where === "desk") await closeTabsFor(cur, all);
   const note = (r.text.match(/note: (.*)/) || [])[1];
   const b = await vscode.window.showInformationMessage(
@@ -356,51 +478,108 @@ async function sendCloudItem(n) {
   if (b === "Copy link") vscode.env.clipboard.writeText(link);
 }
 
-async function forgetCloudItem(n) {
-  if (!n || !n.s) return;
+async function forgetCloudItem(a, n) {
+  if (!n || !n.s) return a.end("nothing", { why: "no session given" });
   const go = await vscode.window.showWarningMessage(
     `Remove "${nameOf(n.s)}" from the Cloud list?`,
     { modal: true, detail: "Only agentferry's list. The session itself stays on claude.ai/code until you archive it there." },
     "Remove"
   );
-  if (go !== "Remove") return;
+  if (go !== "Remove") return a.end("cancelled", { why: "remove question dismissed" });
   const r = await agentferry(["cloud", "--forget", n.s.ID]);
-  out.appendLine(`$ agentferry cloud --forget ${n.s.ID}\n${r.text}\n`);
+  log.info(`[${a.id}] output:\n${r.text}`);
+  a.end(r.code ? "failed" : "moved", { to: "forgotten", code: r.code });
   refresh();
 }
 
-async function takeAllBack(n) {
+async function takeAllBack(a, n) {
   const where = n && n.section && n.section.key === "cloud" ? "cloud" : "phone";
   const all = await refresh();
   const list = (all || []).filter((s) => s.Where === where);
-  if (!list.length) return vscode.window.showInformationMessage(`agentferry: nothing ${where === "cloud" ? "in the cloud" : "on the phone"}.`);
+  if (!list.length) {
+    a.end("nothing", { why: all ? `nothing ${where === "cloud" ? "in the cloud" : "on the phone"}` : "session list failed" });
+    return vscode.window.showInformationMessage(`agentferry: nothing ${where === "cloud" ? "in the cloud" : "on the phone"}.`);
+  }
   const go = await vscode.window.showWarningMessage(
     `Take all ${list.length} back to the desk?\n${list.map((s) => `• ${nameOf(s)} (${s.Project})`).join("\n")}`,
     { modal: true },
     "Take all back"
   );
-  if (go === "Take all back") await takeBack(list, all);
+  if (go === "Take all back") await takeBack(a, list, all);
+  else a.end("cancelled", { why: "take-all question dismissed" });
+}
+
+// ---- debugging --------------------------------------------------------------------------------
+function tailJournal(n, pid) {
+  let lines = [];
+  try {
+    lines = fs.readFileSync(journalPath(), "utf8").split("\n").filter(Boolean);
+  } catch {}
+  return lines
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return null;
+      }
+    })
+    .filter((e) => e && (!pid || e.pid === pid))
+    .slice(-n);
+}
+
+// For bug reports: versions, settings and this window's recent events. Copied, not sent anywhere.
+async function copyDebugInfo(a) {
+  const ver = async (file, args) => {
+    const env = { ...process.env, PATH: `${process.env.PATH || ""}:${path.join(os.homedir(), ".local/bin")}` };
+    return new Promise((r) =>
+      execFile(file, args, { env, timeout: 10_000 }, (err, so) => r(err ? `not found (${err.code})` : `${so}`.trim().split("\n")[0]))
+    );
+  };
+  const cli = await agentferry(["--version"]);
+  const info = [
+    `agentferry extension ${extVersion}; CLI ${cli.code ? `failed (${cli.text.slice(0, 200)})` : cli.text}`,
+    `agentferry.path: ${customPath() || "(bundled)"}`,
+    `VS Code ${vscode.version}; ${process.platform} ${os.release()}; log level ${vscode.LogLevel ? vscode.LogLevel[log.logLevel] : log.logLevel}`,
+    `claude: ${await ver("claude", ["--version"])}; tmux: ${await ver("tmux", ["-V"])}; python3: ${await ver("python3", ["--version"])}`,
+    `last refresh error: ${lastRefreshError || "none"}`,
+    "",
+    "Recent events in this window:",
+    ...tailJournal(40, process.pid).map((e) => JSON.stringify(e)),
+  ].join("\n");
+  await vscode.env.clipboard.writeText(info);
+  a.end("moved", { to: "clipboard" });
+  const b = await vscode.window.showInformationMessage(
+    "agentferry: debug info copied. It has session titles; check it before pasting it anywhere public.",
+    "Show log",
+    "Open an issue"
+  );
+  if (b === "Show log") log.show(true);
+  if (b === "Open an issue") vscode.env.openExternal(vscode.Uri.parse("https://github.com/mrdole/agentferry/issues/new"));
 }
 
 function activate(context) {
   extDir = context.extensionPath;
+  extVersion = (context.extension && context.extension.packageJSON && context.extension.packageJSON.version) || "?";
+  log = vscode.window.createOutputChannel("agentferry", { log: true });
+  log.info(`agentferry ${extVersion} in window "${windowName()}" (pid ${process.pid}); events: ${journalPath()}`);
   checkNeeds();
-  out = vscode.window.createOutputChannel("agentferry");
   tree = new WhereTree();
   view = vscode.window.createTreeView("agentferryWhere", { treeDataProvider: tree });
   status = vscode.window.createStatusBarItem("agentferry.phone", vscode.StatusBarAlignment.Left, 50);
   status.name = "agentferry: on the phone";
   status.command = "agentferryWhere.focus";
   context.subscriptions.push(
-    out,
+    log,
     view,
     status,
-    vscode.commands.registerCommand("agentferry.handoff", handoff),
-    vscode.commands.registerCommand("agentferry.takeBack", takeBackItem),
-    vscode.commands.registerCommand("agentferry.takeAllBack", takeAllBack),
-    vscode.commands.registerCommand("agentferry.sendPhone", sendPhoneItem),
-    vscode.commands.registerCommand("agentferry.sendCloud", sendCloudItem),
-    vscode.commands.registerCommand("agentferry.forgetCloud", forgetCloudItem),
+    vscode.commands.registerCommand("agentferry.handoff", guarded("handoff", handoff)),
+    vscode.commands.registerCommand("agentferry.takeBack", guarded("takeBack", takeBackItem)),
+    vscode.commands.registerCommand("agentferry.takeAllBack", guarded("takeAllBack", takeAllBack)),
+    vscode.commands.registerCommand("agentferry.sendPhone", guarded("sendPhone", sendPhoneItem)),
+    vscode.commands.registerCommand("agentferry.sendCloud", guarded("sendCloud", sendCloudItem)),
+    vscode.commands.registerCommand("agentferry.forgetCloud", guarded("forgetCloud", forgetCloudItem)),
+    vscode.commands.registerCommand("agentferry.showLog", () => log.show(true)),
+    vscode.commands.registerCommand("agentferry.copyDebugInfo", guarded("copyDebugInfo", copyDebugInfo)),
     vscode.commands.registerCommand("agentferry.openCloud", (n) => n && n.s && n.s.Link && vscode.env.openExternal(vscode.Uri.parse(n.s.Link))),
     vscode.commands.registerCommand("agentferry.copyLink", (n) => n && n.s && n.s.Link && vscode.env.clipboard.writeText(n.s.Link)),
     vscode.commands.registerCommand("agentferry.refresh", refresh),

@@ -58,6 +58,7 @@ instead, set `agentferry.path`.
 | `agentferry.path` | empty (bundled) | another agentferry command to run (user settings only; ignored in a folder's `.vscode/settings.json` and in untrusted folders) |
 | `agentferry.closeTabOnSend` | `true` | close the stopped Claude tab after sending it away |
 | `agentferry.refreshSeconds` | `15` | how often the list refreshes while the window is focused |
+| `agentferry.eventLog` | `true` | write what each click did to `~/.local/state/agentferry/events.jsonl` (see Troubleshooting) |
 
 Environment variables read by agentferry (`AGENTFERRY_TMUX_SESSION`, `AGENTFERRY_WORKSPACES`, ...) are listed in the
 [main README](https://github.com/mrdole/agentferry#environment).
@@ -70,7 +71,19 @@ Environment variables read by agentferry (`AGENTFERRY_TMUX_SESSION`, `AGENTFERRY
   saved to disk after a message, and VS Code can't open it before that.
 - Tabs are matched to sessions by title. A tab is only closed automatically when no other live session has the
   same title.
-- Output of every move is in the **agentferry** output channel.
+
+## Troubleshooting
+
+- **View → Output → agentferry** (or **agentferry: Show log** in the Where list's `...` menu) shows every click in
+  this window: `[id] handoff: start`, `picker shown`, `picked`, `asked: still working…`, `ran args=… code=0 ms=…`,
+  then `end moved|partial|failed|cancelled|nothing|crashed` with the reason. For more detail (every command run,
+  stderr) use **Developer: Set Log Level → agentferry → Trace**.
+- If a send did nothing visible, it was probably cancelled (the list closed, or the still-working question was
+  dismissed). The status bar shows "nothing moved (why)" for a few seconds, and the log has it.
+- Across all windows and terminal moves: `agentferry events` (last 20), `agentferry events -f` (follow live),
+  `--json` for raw lines. Ids, session names and outcomes only, never message text.
+- For a bug report: **agentferry: Copy debug info** copies versions, settings and this window's recent events.
+  It contains session titles; check it before you paste it anywhere public.
 
 ## License
 
