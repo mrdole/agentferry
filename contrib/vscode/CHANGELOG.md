@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.2 (2026-12-01)
+Sessions are named after their titles.
+- `agentferry ps`, the handoff and the phone now use the conversation's title (a /rename title, a name you gave,
+  else Claude Code's AI title), not Claude Code's placeholder name (`myproject-8b`), which changes every time
+  the process restarts. NAME is the dashed form (`handoff-naming-issues`); sessions sharing a title get the start
+  of their session id added.
+- Moving a session to the phone passes the title to Remote Control, so the Claude app shows it too.
+- Old names keep working: placeholder names, tmux window names, titles and session ids all find a session.
+- Phone sessions are tracked by tmux window id and session id, not by window name.
+
 ## 0.5.1 (2026-12-01)
 Security fix: update from 0.5.0.
 - `agentferry.path` (the program the extension runs) is now read from user settings only. In 0.5.0 a folder's

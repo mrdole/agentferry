@@ -2,7 +2,7 @@
   "name": "agentferry",
   "displayName": "agentferry: move Claude Code sessions between desk, phone and cloud",
   "description": "Unofficial, not affiliated with Anthropic. Moves Claude Code sessions between VS Code tabs, the Claude phone app (Remote Control) and Claude Code on the web, from a list with lights and take-back buttons. Linux; needs tmux, jq, python3.",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "publisher": "mrdole",
   "license": "MIT",
   "icon": "media/icon.png",

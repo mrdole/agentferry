@@ -35,6 +35,8 @@ if cmd == "has-session":
     sys.exit(1)
 if cmd == "capture-pane":
     print("Remote Control: https://claude.ai/code/session_TEST123")
+if cmd in ("new-window", "new-session") and "-P" in sys.argv:
+    print("@7")
 sys.exit(0)
 '''
 # claude / code: record argv, do nothing.
@@ -92,15 +94,18 @@ class FakeHome:
         self.procs.append(pid)
         return pid
 
-    def session(self, sid, name, cwd, entrypoint="claude-vscode", status="idle", transcript=True, title=None):
+    def session(self, sid, name, cwd, entrypoint="claude-vscode", status="idle", transcript=True, title=None,
+                ai_title=None, name_source="derived"):
         pid = self.live_pid()
         (self.claude / "sessions" / f"{pid}.json").write_text(json.dumps({
-            "pid": pid, "sessionId": sid, "cwd": cwd, "name": name, "entrypoint": entrypoint,
-            "status": status, "startedAt": int(time.time() * 1000)}))
+            "pid": pid, "sessionId": sid, "cwd": cwd, "name": name, "nameSource": name_source,
+            "entrypoint": entrypoint, "status": status, "startedAt": int(time.time() * 1000)}))
         if transcript:
             d = self.claude / "projects" / cwd.replace("/", "-").replace(".", "-")
             d.mkdir(parents=True, exist_ok=True)
             lines = [{"type": "user", "message": "hi"}]
+            if ai_title is not None:
+                lines.append({"type": "ai-title", "aiTitle": ai_title})
             if title is not None:
                 lines.append({"type": "custom-title", "customTitle": title})
             # Claude Code writes compact JSON lines
@@ -167,8 +172,48 @@ class AgentferryCLI(unittest.TestCase):
         self.assertEqual(ss[SID1]["Title"], "Fix the login page")
         self.assertEqual(ss[SID2]["Where"], "terminal")
         self.assertEqual(ss[SID3]["Where"], "phone")
+        self.assertEqual(ss[SID1]["Name"], "fix-the-login-page")
         self.assertEqual(ss[SID3]["Name"], "app-phone")
         self.assertEqual(ss[SID3]["Link"], "https://claude.ai/code/session_TEST123")
+
+    def test_names_come_from_titles_not_placeholders(self):
+        proj = str(self.fh.home / "Projects" / "house")
+        self.fh.session(SID1, "house-8b", proj, ai_title="Handoff naming issues")
+        self.fh.session(SID2, "house-b7", proj, ai_title="AI guess", title="Wall photos: follow-up?")
+        self.fh.session(SID3, "My own name", proj, ai_title="AI guess 2", name_source="user")
+        ss = self.ps_json()
+        self.assertEqual(ss[SID1]["Name"], "handoff-naming-issues")
+        self.assertEqual(ss[SID2]["Name"], "wall-photos-follow-up")
+        self.assertEqual(ss[SID3]["Name"], "my-own-name")
+        # the old placeholder name, the title and an id prefix all still find it
+        for alias in ("house-8b", "Handoff naming issues", "handoff-naming", SID1[:8]):
+            r = run(["inspect", alias], self.fh)
+            self.assertEqual(r.returncode, 0, alias + r.stderr)
+            self.assertEqual(json.loads(r.stdout)["ID"], SID1)
+
+    def test_shared_titles_stay_unique(self):
+        proj = str(self.fh.home / "p")
+        for sid, n in ((SID1, "p-63"), (SID2, "p-dd")):
+            self.fh.session(sid, n, proj, ai_title="House app handoff")
+        ss = self.ps_json()
+        self.assertEqual({ss[SID1]["Name"], ss[SID2]["Name"]}, {"house-app-handoff-1111", "house-app-handoff-2222"})
+        self.assertNotEqual(run(["inspect", "House app handoff"], self.fh).returncode, 0)  # ambiguous
+        r = run(["inspect", "p-dd"], self.fh)
+        self.assertEqual(json.loads(r.stdout)["ID"], SID2)
+
+    def test_phone_row_is_found_by_sid_and_titled(self):
+        """A resumed phone session re-registers under a new placeholder; the row still uses the window's @sid."""
+        proj = str(self.fh.home / "p")
+        self.fh.session(SID3, "p-7b", proj, entrypoint="cli", ai_title="Spoolman plate builds")
+        self.fh.windows.write_text(f"p-39\t{SID3}\t{proj}\t\t@15\t\n")
+        ss = self.ps_json()
+        self.assertEqual(ss[SID3]["Where"], "phone")
+        self.assertEqual(ss[SID3]["Name"], "spoolman-plate-builds")
+        self.fh.log.write_text("")
+        r = run(["stop", "p-39"], self.fh)  # the old window name still works
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kills = [c for c in self.fh.calls() if c and c[0] == "kill-window"]
+        self.assertEqual(kills, [["kill-window", "-t", "@15"]])
 
     def test_dead_and_broken_registry_entries_are_skipped(self):
         proj = str(self.fh.home / "p")
@@ -185,8 +230,9 @@ class AgentferryCLI(unittest.TestCase):
             sid = f"{i:08d}-0000-4000-8000-000000000000"
             self.fh.session(sid, name, proj, entrypoint="cli", title=name)
         ss = self.ps_json()
-        self.assertEqual(sorted(s["Name"] for s in ss.values()), sorted(HOSTILE))
+        self.assertEqual(sorted(s["Label"] for s in ss.values()), sorted(HOSTILE))
         self.assertEqual(sorted(s["Title"] for s in ss.values()), sorted(HOSTILE))
+        self.assertEqual(len({s["Name"] for s in ss.values()}), len(HOSTILE))
         r = run(["ps", "--format", "{{.Name}}"], self.fh)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.fh.work / "PWNED").exists())
@@ -260,6 +306,25 @@ class HandoffCLI(unittest.TestCase):
         self.assertEqual(claude_calls[-1], ["claude", "--resume", SID1, "--remote-control", name])
         # the VS Code copy was stopped
         self.assertNotEqual(subprocess.run(["kill", "-0", str(pid)], stderr=subprocess.DEVNULL).returncode, 0)
+
+    def test_phone_uses_title_for_remote_control_and_window(self):
+        proj = str(self.fh.home / "p")
+        self.fh.session(SID1, "p-39", proj, ai_title="Spoolman: plate builds")
+        r = run(["phone", "spoolman-plate-builds"], self.fh, prog=HANDOFF)
+        self.assertIn("1 moved", r.stdout, r.stdout + r.stderr)
+        new = [c for c in self.fh.calls() if c and c[0] in ("new-session", "new-window")][0]
+        self.assertEqual(new[new.index("-n") + 1], "spoolman-plate-builds")
+        subprocess.run(["sh", "-c", new[-1]], env=self.fh.env(), cwd=self.fh.work, check=True, timeout=30)
+        claude_calls = [c for c in self.fh.calls() if c and c[0] == "claude"]
+        self.assertEqual(claude_calls[-1], ["claude", "--resume", SID1, "--remote-control", "Spoolman: plate builds"])
+        sets = [c for c in self.fh.calls() if c and c[0] == "set-option"]
+        self.assertTrue(sets and all(c[c.index("-t") + 1] == "@7" for c in sets), sets)
+
+    def test_agentferry_phone_resolves_names_to_ids(self):
+        proj = str(self.fh.home / "p")
+        self.fh.session(SID1, "p-39", proj, ai_title="Some title")
+        r = run(["phone", "Some title"], self.fh)
+        self.assertIn("1 moved", r.stdout, r.stdout + r.stderr)
 
     def test_phone_skips_odd_session_id(self):
         proj = str(self.fh.home / "p")

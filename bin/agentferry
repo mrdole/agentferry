@@ -40,7 +40,7 @@ def env(name, default=None):
     """AGENTFERRY_<name>, or the old CCR_<name> from before the rename."""
     return os.environ.get(f"AGENTFERRY_{name}") or os.environ.get(f"CCR_{name}") or default
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 HOME = Path.home()
 CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
@@ -76,23 +76,45 @@ def transcript(cwd, sid):
     return PROJECTS / re.sub(r"[/.]", "-", cwd) / f"{sid}.jsonl"
 
 
-def title(tr):
-    """The conversation's title as the VS Code tab shows it: last custom (renamed) title, else last AI title."""
+def titles(tr):
+    """{"customTitle": .., "aiTitle": ..}: the last of each in the transcript ("" if none)."""
+    out = {"customTitle": "", "aiTitle": ""}
     try:
         with tr.open("rb") as f:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - 2_000_000))
             tail = f.read().decode("utf-8", "replace")
     except OSError:
-        return ""
-    for key in ("customTitle", "aiTitle"):
+        return out
+    for key in out:
         m = re.findall(r'"' + key + r'":"((?:[^"\\]|\\.)*)"', tail)
         if m:
             try:
-                return json.loads('"' + m[-1] + '"')
+                out[key] = json.loads('"' + m[-1] + '"')
             except json.JSONDecodeError:
-                return m[-1]
-    return ""
+                out[key] = m[-1]
+    return out
+
+
+def title(tr):
+    """The conversation's title as the VS Code tab shows it: last custom (renamed) title, else last AI title."""
+    t = titles(tr)
+    return t["customTitle"] or t["aiTitle"]
+
+
+def slug(text, limit=40):
+    """A typeable session name from a title: "Fix the login page!" -> "fix-the-login-page". Same rule as the handoff."""
+    s = re.sub(r"[^\w]+", "-", text.lower()).strip("-_")
+    if len(s) > limit:
+        s = s[:limit]
+        s = s[:s.rindex("-")] if "-" in s[limit // 2:] else s
+    return s.strip("-_")
+
+
+def label(t, user_name="", fallback="?"):
+    """What a session is called: a /rename title, else a name the user gave, else the AI title, else Claude Code's
+    placeholder (<project>-<2 hex>, which changes every time the process restarts)."""
+    return t["customTitle"] or user_name or t["aiTitle"] or fallback
 
 
 def vs_groups():
@@ -110,14 +132,19 @@ def vs_groups():
 
 
 def tmux_windows():
-    """{sid: {window, cwd, group}} for windows in the phone tmux session."""
-    out = sh("tmux", "list-windows", "-t", TSESS, "-F", "#W\t#{@sid}\t#{@cwd}\t#{@group}")
+    """{sid: {window, cwd, group, wid, name}} for windows in the phone tmux session (found by @sid, not by name)."""
+    out = sh("tmux", "list-windows", "-t", TSESS, "-F", "#W\t#{@sid}\t#{@cwd}\t#{@group}\t#{window_id}\t#{@name}")
     wins = {}
     for line in out.splitlines():
-        w, sid, cwd, group = (line.split("\t") + ["", "", ""])[:4]
+        w, sid, cwd, group, wid, name = (line.split("\t") + [""] * 5)[:6]
         if sid:
-            wins[sid] = {"window": w, "cwd": cwd, "group": group}
+            wins[sid] = {"window": w, "cwd": cwd, "group": group, "wid": wid, "name": name}
     return wins
+
+
+def win_target(s):
+    """tmux target for a phone session's window: its id (@12) when known, else session:name."""
+    return s.get("WindowId") or f"{TSESS}:{s.get('Window') or s['Name']}"
 
 
 def pane_link(window):
@@ -157,8 +184,10 @@ def sessions():
         else:
             where = "terminal"
         tr = transcript(cwd, sid)
+        t = titles(tr)
+        user_name = (w or {}).get("name") or (r.get("name", "") if r.get("nameSource") == "user" else "")
         s = {
-            "Name": w["window"] if w else r.get("name", "?"),
+            "Name": label(t, user_name, (w or {}).get("window") or r.get("name", "?")),
             "Where": where,
             "Status": r.get("status", "?") if tr.exists() and tr.stat().st_size else "empty",
             "Group": (w or {}).get("group") or gid.get(sid, ""),
@@ -169,19 +198,36 @@ def sessions():
             "Link": pane_link(w["window"]) if w else "",
             "Dir": cwd,
             "Transcript": str(tr),
-            "Title": title(tr),
+            "Title": t["customTitle"] or t["aiTitle"],
             "Entrypoint": r.get("entrypoint", ""),
             "StartedAt": r.get("startedAt", 0),
+            "Window": (w or {}).get("window", ""),
+            "WindowId": (w or {}).get("wid", ""),
+            "RegName": r.get("name", ""),
         }
         out.append(s)
     # phone windows whose process is gone (still starting, or exited)
     for sid, w in wins.items():
         if sid not in seen:
-            out.append({"Name": w["window"], "Where": "phone", "Status": "starting/exited", "Group": w["group"],
+            t = titles(transcript(w["cwd"], sid))
+            out.append({"Name": label(t, w["name"], w["window"]), "Where": "phone", "Status": "starting/exited", "Group": w["group"],
                         "Project": Path(w["cwd"]).name, "Up": "-", "ID": sid, "Pid": "", "Link": pane_link(w["window"]),
                         "Dir": w["cwd"], "Transcript": str(transcript(w["cwd"], sid)),
-                        "Title": title(transcript(w["cwd"], sid)), "Entrypoint": "", "StartedAt": 0})
+                        "Title": t["customTitle"] or t["aiTitle"], "Entrypoint": "", "StartedAt": 0,
+                        "Window": w["window"], "WindowId": w["wid"], "RegName": ""})
     out += cloud_rows()
+    for s in out:  # Name is the typeable form of the label; the label itself stays findable (find())
+        s["Label"], s["Name"] = s["Name"], slug(s["Name"]) or s["Name"]
+    base = {id(s): s["Name"] for s in out}
+    for n in (4, 8, 64):  # several sessions with one title (handoff chains): add the start of the session id
+        count = {}
+        for s in out:
+            count[s["Name"]] = count.get(s["Name"], 0) + 1
+        if all(c == 1 for c in count.values()):
+            break
+        for s in out:
+            if count[s["Name"]] > 1:
+                s["Name"] = base[id(s)] + "-" + s["ID"].replace("session_", "")[:n].lower()
     order = {"phone": 0, "terminal": 1, "desk": 2, "cloud": 3}
     out.sort(key=lambda s: (order.get(s["Where"], 4), s["Project"], s["Name"]))
     return out
@@ -273,7 +319,7 @@ def stop_local(s):
                 break
             time.sleep(0.5)
     if s["Where"] == "phone":
-        subprocess.run(["tmux", "kill-window", "-t", f"{TSESS}:{s['Name']}"], capture_output=True)
+        subprocess.run(["tmux", "kill-window", "-t", win_target(s)], capture_output=True)
 
 
 def to_cloud(s, force):
@@ -413,7 +459,7 @@ def cmd_desk(args):
             if sid:
                 sids.append(sid)
         else:
-            rest.append(n)
+            rest.append(find(n)["ID"])  # the handoff matches session ids; names here include titles and old names
     if names and not rest and not sids:
         sys.exit(1)
     exec_handoff(["desk", *flags, *rest, *sids])
@@ -432,9 +478,10 @@ def exec_handoff(args):
 
 
 def find(name):
+    """A session by name, id, title, tmux window name or Claude Code's placeholder name (so old names keep working)."""
     ss = sessions()
-    for key in ("Name", "ID"):
-        hit = [s for s in ss if s[key] == name]
+    for key in ("Name", "ID", "Label", "Title", "Window", "RegName"):
+        hit = [s for s in ss if s.get(key) and s[key].casefold() == name.casefold()]
         if len(hit) == 1:
             return hit[0]
     hit = [s for s in ss if s["Name"].startswith(name) or s["ID"].startswith(name)]
@@ -595,7 +642,7 @@ def start_session(cwd, group, name, promptfile, dry_run=False):
         subprocess.run(["tmux", "new-window", "-d", "-t", TSESS, "-n", win, "-c", cwd, cmd], check=True)
     else:
         subprocess.run(["tmux", "new-session", "-d", "-s", TSESS, "-n", win, "-c", cwd, cmd], check=True)
-    for k, v in (("@sid", sid), ("@cwd", cwd), ("@group", group)):
+    for k, v in (("@sid", sid), ("@cwd", cwd), ("@group", group), ("@name", name)):
         subprocess.run(["tmux", "set-option", "-w", "-t", f"{TSESS}:{win}", k, v])
 
     for _ in range(20):
@@ -700,7 +747,7 @@ def cmd_attach(args):
     s = find(args[0])
     if s["Where"] != "phone":
         die(f"{s['Name']} is a {s['Where']} session; only phone sessions live in tmux")
-    target = f"{TSESS}:{s['Name']}"
+    target = win_target(s)
     if os.environ.get("TMUX"):
         os.execvp("tmux", ["tmux", "switch-client", "-t", target])
     subprocess.run(["tmux", "select-window", "-t", target])
@@ -722,7 +769,7 @@ def cmd_stop(args):
             if not alive(s["Pid"]):
                 break
             time.sleep(0.5)
-    subprocess.run(["tmux", "kill-window", "-t", f"{TSESS}:{s['Name']}"], capture_output=True)
+    subprocess.run(["tmux", "kill-window", "-t", win_target(s)], capture_output=True)
     print(f"stopped {s['Name']} (conversation {s['ID']} kept; reopen it in VS Code's history or: claude --resume {s['ID']})")
 
 
@@ -741,10 +788,12 @@ def main():
         return
     if c == "desk":
         return cmd_desk(rest)
-    if c == "phone" and any(x["Where"] == "cloud" for n in rest if not n.startswith("-") for x in [find(n)]):
-        die("cloud sessions are already reachable from the phone: Claude app -> Code. Use `agentferry desk` to pull one back.")
     if c == "phone":
-        exec_handoff([c, *rest])
+        found = [find(n) for n in rest if not n.startswith("-")]
+        if any(x["Where"] == "cloud" for x in found):
+            die("cloud sessions are already reachable from the phone: Claude app -> Code. "
+                "Use `agentferry desk` to pull one back.")
+        exec_handoff([c, *[n for n in rest if n.startswith("-")], *[x["ID"] for x in found]])
     {"ps": cmd_ps, "run": cmd_run, "new": cmd_new, "groups": cmd_groups, "ls": cmd_groups, "list": cmd_groups, "logs": cmd_logs,
      "inspect": cmd_inspect, "attach": cmd_attach, "stop": cmd_stop, "cloud": cmd_cloud}[c](rest)
 
